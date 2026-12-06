@@ -18,6 +18,7 @@ function createHost(options = {}) {
   let nextTimer = 1;
   let now = options.now || Date.UTC(2026, 11, 7, 10, 0, 0);
   const traffic = { calls: 0, bytes: 0 };
+  const timerErrors = [];
   const state = {
     reader: options.reader || { openTabs: [], currentBookId: null, bookUid: null, currentIndex: 0 },
     workspace: options.workspace || { id: 'ws-1', name: 'Main' },
@@ -95,6 +96,7 @@ function createHost(options = {}) {
     calls,
     state,
     traffic,
+    timerErrors,
     context,
     load(...relative) {
       for (const rel of relative) {
@@ -116,7 +118,8 @@ function createHost(options = {}) {
         const [id, t] = due;
         now = Math.max(now, t.at);
         if (t.repeat) t.at = now + t.repeat; else timers.delete(id);
-        await t.fn();
+        // Real timers do not wait for an async callback to finish.
+        Promise.resolve().then(t.fn).catch(err => timerErrors.push(err));
         await settle();
       }
       now = target;
