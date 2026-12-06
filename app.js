@@ -2077,7 +2077,7 @@ $('snapshotBtn').onclick=()=>createSnapshot(true,true);
 $('exportBtn').onclick=showExportDialog;
 $('importBtn').onclick=importData;
 $('deleteRangeBtn').onclick=deleteDateRange;
-$('clearBtn').onclick=async()=>{if(await askConfirm(tr('clear_all_confirm'),{danger:true})){if(!await historyStore.clearAll()){await notify(currentLang==='he'?'ניקוי ציר הזמן נכשל':'Could not clear the timeline','error');return}pinned.clear();collapsed.clear();favorites.clear();names={};sessionNotes={};await Promise.all([set(NOTES,{}),persistMeta()]);render();await publishHomepageState();await notify(tr('timeline_cleared'),'success')}};
+$('clearBtn').onclick=async()=>{if(await askConfirm(tr('clear_all_confirm'),{danger:true})){if(!await historyStore.clearAll()){await notify(currentLang==='he'?'ניקוי ציר הזמן נכשל':'Could not clear the timeline','error');return}pinned.clear();collapsed.clear();favorites.clear();names={};sessionNotes={};await Promise.all([set(NOTES,{}),persistMeta()]);rebuildEventIndex();lastRenderSignature='';render();await publishHomepageState();await notify(tr('timeline_cleared'),'success')}};
 
 async function applyStorageLimitsNow(){
   const before=events.length+snaps.length;
