@@ -57,6 +57,7 @@ async function registerLocalizedShortcuts(){
   await call('app.registerShortcut',{id:'save-timeline-snapshot',label:await bgText('saveSnapshot'),key:'ctrl+alt+s',command:'saveTimelineSnapshot'});
 }
 const clean=o=>{const x={};for(const k of ['book','bookId','bookUid','id','type','source','index','currentBook','currentBookId','currentIndex','currentRef','screen','workspaceId','workspaceName','toolId','title','query','ref','key','newValue'])if(o&&o[k]!=null)x[k]=o[k];return x};
+const tabList=state=>Array.isArray(state&&state.openTabs)?state.openTabs.filter(t=>t&&typeof t==='object'):[];
 const bookKey=d=>d.bookUid||d.currentBookId||d.bookId||d.currentBook||d.book||d.toolId||'';
 
 function toolKind(id){return id&&id.startsWith('builtin.')?'tool':'plugin'}
@@ -77,7 +78,7 @@ async function currentState(){const rs=await call('reader.getCurrentState');retu
 async function detectToolTabs(){
   const settings=Object.assign({trackPlugins:true,trackTools:true},await get(SETTINGS,{}));
   const state=await currentState();if(!state)return;
-  const tabs=(state.openTabs||[]).filter(t=>t&&t.toolId&&!t.isSelf&&t.toolId!=='timeline-plugin');
+  const tabs=tabList(state).filter(t=>t.toolId&&!t.isSelf&&t.toolId!=='timeline-plugin');
   const current=new Set();
   for(const t of tabs){
     const key=t.toolId+'|'+(t.book||t.bookId||'');
@@ -106,7 +107,7 @@ async function snapshot(force=false){
     await updateHealth({lastSnapshotErrorAt:now,lastSnapshotError:'reader.getCurrentState unavailable'});
     return null;
   }
-  const tabs=(rs.data.openTabs||[]).map(t=>({id:t.id,toolId:t.toolId,isSelf:t.isSelf,type:t.type,source:t.source,bookId:t.bookId,bookUid:t.bookUid,book:t.book,index:t.index,currentRef:t.currentRef}));
+  const tabs=tabList(rs.data).map(t=>({id:t.id,toolId:t.toolId,isSelf:t.isSelf,type:t.type,source:t.source,bookId:t.bookId,bookUid:t.bookUid,book:t.book,index:t.index,currentRef:t.currentRef}));
   const snap={id:'snap-'+now.toString(36),time:now,workspace:ws.success?ws.data:null,active:{bookUid:rs.data.bookUid,bookId:rs.data.currentBookId,index:rs.data.currentIndex},tabs};
   const raw=await get(SNAPS,[]),list=Array.isArray(raw)?raw:[];
   list.push(snap);if(list.length>300)list.splice(0,list.length-300);await set(SNAPS,list);

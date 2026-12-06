@@ -142,8 +142,12 @@ test('polling never runs two rounds at the same time', async () => {
 
 test('a failed polling round is reported and polling continues', async () => {
   const host = await bootBackground();
-  host.state.reader = { openTabs: 'not-a-list' };
+  const original = host.Otzaria.call;
+  host.Otzaria.call = async (method, params) => (method === 'reader.getCurrentState'
+    ? { success: true, data: { get openTabs() { throw new Error('host failure'); } } }
+    : original(method, params));
   await host.advance(5 * 1000);
+  host.Otzaria.call = original;
   assert.equal(host.storage.get(HEALTH).lastRecordErrorType, 'poll');
   assert.deepEqual(host.timerErrors, []);
   host.state.reader = { openTabs: [{ id: 't1', toolId: 'other-plugin' }] };
@@ -211,4 +215,12 @@ test('an idle background writes no backups', async () => {
   const first = backups();
   await host.advance(3 * 60 * MIN);
   assert.equal(backups(), first);
+});
+
+test('tolerates a malformed list of open tabs', async () => {
+  const host = await bootBackground({ reader: { openTabs: [null, 'x', { id: 't1', bookId: 'b1' }], currentBookId: 'b1' } });
+  assert.deepEqual(host.storage.get(SNAPS)[0].tabs.map(t => t.id), ['t1']);
+  host.state.reader = { openTabs: { not: 'a list' } };
+  await host.advance(5 * 1000);
+  assert.equal((host.storage.get(HEALTH) || {}).lastRecordError, undefined);
 });
