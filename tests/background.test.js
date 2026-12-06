@@ -11,7 +11,7 @@ const DAY = 24 * 60 * MIN;
 
 async function bootBackground(options) {
   const host = createHost(options);
-  host.load('background.js');
+  host.load('timeline-core.js', 'background.js');
   await host.emit('plugin.boot', {});
   await settle();
   return host;

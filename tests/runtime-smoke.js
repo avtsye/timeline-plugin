@@ -1,7 +1,9 @@
 const fs=require('fs');
-const app=fs.readFileSync('app.js','utf8');
+// timeline-core.js is loaded by both pages, so its source counts for both.
+const core=fs.readFileSync('timeline-core.js','utf8');
+const app=fs.readFileSync('app.js','utf8')+';'+core;
 const html=fs.readFileSync('index.html','utf8');
-const background=fs.readFileSync('background.js','utf8');
+const background=fs.readFileSync('background.js','utf8')+';'+core;
 const manifest=JSON.parse(fs.readFileSync('manifest.json','utf8'));
 
 const ids=[...app.matchAll(/\$\('([^']+)'\)/g)].map(m=>m[1]);
@@ -60,7 +62,7 @@ for(const required of [
 ]){
   if(!app.includes(required)) throw new Error('Missing Timeline 0.15 capability: '+required);
 }
-const bg=fs.readFileSync('background.js','utf8');
+const bg=background;
 for(const required of ['function applyRetention','function archiveExpired','RETENTION_CHECK_GAP','50000']){
   if(!bg.includes(required)) throw new Error('Missing retention/performance capability: '+required);
 }

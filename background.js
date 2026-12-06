@@ -1,12 +1,13 @@
 (() => {
 'use strict';
 
-const EVENTS='timeline.events.v2';
-const SNAPS='timeline.snapshots.v1';
-const SETTINGS='timeline.settings.v1';
-const TOOL_STATE='timeline.tool_state.v1';
-const HEALTH='timeline.health.v1';
-const LAST_BACKUP='timeline.last_backup.v1';
+const Core=TimelineCore;
+const EVENTS=Core.KEYS.events;
+const SNAPS=Core.KEYS.snapshots;
+const SETTINGS=Core.KEYS.settings;
+const TOOL_STATE=Core.KEYS.toolState;
+const HEALTH=Core.KEYS.health;
+const LAST_BACKUP=Core.KEYS.lastBackup;
 const SESSION_GAP=30*60*1000;
 const MERGE_GAP=2*60*1000;
 const SNAP_GAP=15*60*1000;
@@ -16,9 +17,7 @@ const STALE_SNAPSHOT=35*60*1000;
 const RETENTION_CHECK_GAP=60*60*1000;
 let q=Promise.resolve(),wired=false,pollTimer=null,knownToolTabs=new Set(),toolBaselineReady=false,lastHealthTick=0,bootPrivacyCleared=false,lastSearchSignatures=null,toolStatePersisted=false;
 
-const call=async(m,p={})=>{try{return await Otzaria.call(m,p)}catch(_){return{success:false,data:null}}};
-const get=async(k,f)=>{const r=await call('storage.get',{key:k});return r&&r.success&&r.data!=null?r.data:f};
-const set=(k,v)=>call('storage.set',{key:k,value:v});
+const{call,get,set}=Core.hostClient(Otzaria);
 // The health record is kept in memory and written in batches: it changes on
 // every recorded event, but only the diagnostics screen reads it.
 let healthCache=null,healthDirty=false;
@@ -57,7 +56,7 @@ async function registerLocalizedShortcuts(){
   await call('app.registerShortcut',{id:'save-timeline-snapshot',label:await bgText('saveSnapshot'),key:'ctrl+alt+s',command:'saveTimelineSnapshot'});
 }
 const clean=o=>{const x={};for(const k of ['book','bookId','bookUid','id','type','source','index','currentBook','currentBookId','currentIndex','currentRef','screen','workspaceId','workspaceName','toolId','title','query','ref','key','newValue'])if(o&&o[k]!=null)x[k]=o[k];return x};
-const tabList=state=>Array.isArray(state&&state.openTabs)?state.openTabs.filter(t=>t&&typeof t==='object'):[];
+const tabList=Core.tabList;
 const bookKey=d=>d.bookUid||d.currentBookId||d.bookId||d.currentBook||d.book||d.toolId||'';
 
 function toolKind(id){return id&&id.startsWith('builtin.')?'tool':'plugin'}
@@ -96,38 +95,17 @@ async function snapshot(force=false){
     await updateHealth({lastSnapshotErrorAt:now,lastSnapshotError:'reader.getCurrentState unavailable'});
     return null;
   }
-  const tabs=tabList(rs.data).map(t=>({id:t.id,toolId:t.toolId,isSelf:t.isSelf,type:t.type,source:t.source,bookId:t.bookId,bookUid:t.bookUid,book:t.book,index:t.index,currentRef:t.currentRef}));
+  const tabs=Core.snapshotTabs(rs.data);
   const snap={id:'snap-'+now.toString(36),time:now,workspace:ws.success?ws.data:null,active:{bookUid:rs.data.bookUid,bookId:rs.data.currentBookId,index:rs.data.currentIndex},tabs};
   const raw=await get(SNAPS,[]),list=Array.isArray(raw)?raw:[];
-  list.push(snap);if(list.length>300)list.splice(0,list.length-300);await set(SNAPS,list);
+  list.push(snap);if(list.length>Core.MAX_SNAPSHOTS)list.splice(0,list.length-Core.MAX_SNAPSHOTS);await set(SNAPS,list);
   lastSnapshotTime=now;
   await updateHealth({lastSnapshotAt:now,lastSnapshotError:null});
   return snap;
 }
 
-function summarizeArchive(events,snaps){
-  const days={};
-  for(const e of Array.isArray(events)?events:[]){
-    const d=new Date(e.time||0);
-    const key=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
-    if(!days[key])days[key]={events:0,sessions:{},types:{},books:{},plugins:{}};
-    const x=days[key];x.events++;if(e.sessionId)x.sessions[e.sessionId]=1;x.types[e.type]=(x.types[e.type]||0)+1;
-    const data=e.data||{},book=data.currentBook||data.book||data.currentBookId||data.bookId,plugin=data.toolId;
-    if(book&&(e.type==='book'||e.type==='ref'))x.books[book]=(x.books[book]||0)+1;
-    if(plugin&&e.type==='plugin')x.plugins[plugin]=(x.plugins[plugin]||0)+1;
-  }
-  return {
-    schemaVersion:1,updatedAt:new Date().toISOString(),
-    totals:{events:Array.isArray(events)?events.length:0,snapshots:Array.isArray(snaps)?snaps.length:0,days:Object.keys(days).length},
-    days:Object.fromEntries(Object.entries(days).map(([k,v])=>[k,{
-      events:v.events,sessions:Object.keys(v.sessions).length,types:v.types,
-      topBooks:Object.entries(v.books).sort((a,b)=>b[1]-a[1]).slice(0,10),
-      topPlugins:Object.entries(v.plugins).sort((a,b)=>b[1]-a[1]).slice(0,10)
-    }]))
-  };
-}
 async function readSummaryArchive(){
-  const r=await call('fs.readFile',{path:'backups/archive-summary.json'});
+  const r=await call('fs.readFile',{path:Core.ARCHIVE_PATH});
   if(!r.success||!r.data||typeof r.data.content!=='string')return{schemaVersion:3,archivedDays:{},days:{}};
   try{
     const parsed=JSON.parse(r.data.content)||{};
@@ -138,42 +116,13 @@ async function readSummaryArchive(){
     return parsed;
   }catch(_){return{schemaVersion:3,archivedDays:{},days:{}}}
 }
-function mergeDayMaps(baseDays,incomingDays){
-  const out={...baseDays};
-  for(const [day,x] of Object.entries(incomingDays||{})){
-    if(!out[day]){out[day]={...x};continue}
-    const prev=out[day],types={...(prev.types||{})};
-    for(const [k,v] of Object.entries(x.types||{}))types[k]=(types[k]||0)+Number(v||0);
-    const bookCounts={};for(const [k,v] of [...(prev.topBooks||[]),...(x.topBooks||[])])bookCounts[k]=(bookCounts[k]||0)+Number(v||0);
-    const pluginCounts={};for(const [k,v] of [...(prev.topPlugins||[]),...(x.topPlugins||[])])pluginCounts[k]=(pluginCounts[k]||0)+Number(v||0);
-    out[day]={
-      events:Number(prev.events||0)+Number(x.events||0),
-      sessions:Number(prev.sessions||0)+Number(x.sessions||0),
-      types,
-      topBooks:Object.entries(bookCounts).sort((a,b)=>b[1]-a[1]).slice(0,10),
-      topPlugins:Object.entries(pluginCounts).sort((a,b)=>b[1]-a[1]).slice(0,10)
-    };
-  }
-  return out;
-}
-function archivePayload(archivedDays,currentSummary){
-  const currentDays=(currentSummary&&currentSummary.days)||{},days=mergeDayMaps(archivedDays,currentDays),vals=Object.values(days);
-  return{
-    schemaVersion:3,updatedAt:new Date().toISOString(),archivedDays,days,
-    totals:{
-      events:vals.reduce((n,x)=>n+Number(x.events||0),0),
-      days:Object.keys(days).length,
-      snapshots:Number((currentSummary&&currentSummary.totals&&currentSummary.totals.snapshots)||0)
-    }
-  };
-}
 async function archiveExpired(expiredEvents,expiredSnaps=[]){
   if(!expiredEvents.length&&!expiredSnaps.length)return;
-  const old=await readSummaryArchive(),addSummary=summarizeArchive(expiredEvents,expiredSnaps);
-  const archivedDays=mergeDayMaps(old.archivedDays||{},addSummary.days||{});
-  const merged=archivePayload(archivedDays,{days:{},totals:{snapshots:0}});
+  const old=await readSummaryArchive(),addSummary=Core.summarizeArchive(expiredEvents,expiredSnaps);
+  const archivedDays=Core.mergeDayMaps(old.archivedDays||{},addSummary.days||{});
+  const merged=Core.archivePayload(archivedDays,{days:{},totals:{snapshots:0}});
   merged.archivedBefore=Date.now();
-  await call('fs.writeFile',{path:'backups/archive-summary.json',content:JSON.stringify(merged)});
+  await call('fs.writeFile',{path:Core.ARCHIVE_PATH,content:JSON.stringify(merged)});
 }
 async function applyRetention(force=false){
   const now=Date.now(),health=await loadHealth();
@@ -198,10 +147,10 @@ async function applyRetention(force=false){
 }
 async function writeSummaryArchive(events,snaps,settings){
   if(settings.summaryArchiveEnabled===false)return;
-  const current=summarizeArchive(events,snaps),old=await readSummaryArchive();
-  const merged=archivePayload(old.archivedDays||{},current);
+  const current=Core.summarizeArchive(events,snaps),old=await readSummaryArchive();
+  const merged=Core.archivePayload(old.archivedDays||{},current);
   merged.totals.snapshots=Array.isArray(snaps)?snaps.length:0;
-  await call('fs.writeFile',{path:'backups/archive-summary.json',content:JSON.stringify(merged)});
+  await call('fs.writeFile',{path:Core.ARCHIVE_PATH,content:JSON.stringify(merged)});
 }
 
 async function rotateBackups(force=false){

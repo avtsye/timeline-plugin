@@ -1,10 +1,11 @@
 (() => {
 'use strict';
 
-const EVENTS='timeline.events.v2';
-const LEGACY='timeline.events.v1';
-const SNAPS='timeline.snapshots.v1';
-const SETTINGS='timeline.settings.v1';
+const Core=TimelineCore;
+const EVENTS=Core.KEYS.events;
+const LEGACY=Core.KEYS.legacyEvents;
+const SNAPS=Core.KEYS.snapshots;
+const SETTINGS=Core.KEYS.settings;
 const PINS='timeline.pins.v1';
 const COLLAPSED='timeline.collapsed.v1';
 const NAMES='timeline.names.v1';
@@ -12,7 +13,7 @@ const FAVORITES='timeline.favorites.v1';
 const SAVED_FILTERS='timeline.saved_filters.v1';
 const MIGRATIONS='timeline.plugin_migrations.v1';
 const NOTES='timeline.session_notes.v1';
-const HEALTH='timeline.health.v1';
+const HEALTH=Core.KEYS.health;
 
 const $=id=>document.getElementById(id);
 let events=[],snaps=[],searches=[],installed=[];
@@ -201,7 +202,7 @@ async function registerLocalizedShortcuts(){
   await call('app.registerShortcut',{id:'save-timeline-snapshot',label:currentLang==='he'?'שמור נקודת שחזור בציר הזמן':'Save a Timeline restore point',key:'ctrl+alt+s',command:'saveTimelineSnapshot'});
 }
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const dk=t=>{const d=new Date(t);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
+const dk=Core.dayKey;
 const fmt=v=>new Intl.DateTimeFormat(locale(),{hour:'2-digit',minute:'2-digit'}).format(new Date(v));
 const fmtDate=v=>formatDate(v,{day:'numeric',month:'short',year:'numeric'});
 
@@ -1621,11 +1622,7 @@ function showExportDialog(){
     actions.appendChild(all);actions.appendChild(filteredBtn);actions.appendChild(day);body.appendChild(actions);
   });
 }
-function mergeById(a,b){
-  const m=new Map();
-  [...(a||[]),...(b||[])].forEach(x=>{if(!x)return;const k=x.id||JSON.stringify([x.time,x.type,x.sessionId,x.label]);m.set(k,x)});
-  return[...m.values()].sort((x,y)=>(x.time||0)-(y.time||0));
-}
+const mergeById=Core.mergeById;
 async function importData(){
   const pick=await call('fs.pickUserFile',{title:tr('import_timeline'),extensions:['json'],access:'read'});
   if(!pick.success||pick.data.cancelled)return;
@@ -1843,10 +1840,10 @@ function sync(){
 }
 async function load(){
   events=await get(EVENTS,[]);
-  const migrationDone=await get('timeline.legacy_migration_completed.v1',false);
+  const migrationDone=await get(Core.KEYS.legacyMigrationDone,false);
   if(!migrationDone){
     if(!Array.isArray(events)||!events.length){const old=await get(LEGACY,[]);if(Array.isArray(old)&&old.length){events=old;await set(EVENTS,events)}}
-    await set('timeline.legacy_migration_completed.v1',true);
+    await set(Core.KEYS.legacyMigrationDone,true);
   }
   const values=await Promise.all([
     get(SNAPS,[]),get(SETTINGS,{}),get(PINS,[]),get(COLLAPSED,[]),get(FAVORITES,[]),get(NAMES,{}),
