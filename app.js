@@ -58,7 +58,7 @@ restore_selected:'שחזר נבחרים',all_restore_points:'כל נקודות �
 export_timeline:'ייצוא ציר הזמן',choose_export:'בחר מה לייצא לקובץ JSON.',filtered_view:'התצוגה המסוננת',
 import_timeline:'ייבוא ציר הזמן',merge_import_confirm:'למזג את קובץ ציר הזמן עם הנתונים הקיימים?',import_done:'הייבוא הושלם',
 invalid_timeline_file:'קובץ ציר זמן לא תקין',read_file_failed:'קריאת הקובץ נכשלה',export_saved:'הייצוא נשמר',export_failed:'הייצוא נכשל',
-diagnostics_title:'אבחון',health:'בריאות',storage:'אחסון',last_snapshot:'נקודת שחזור אחרונה',internal_backups:'גיבויים פנימיים',
+diagnostics_title:'אבחון',health:'בריאות',storage:'אחסון',last_record_error:'שגיאת רישום אחרונה',last_snapshot:'נקודת שחזור אחרונה',internal_backups:'גיבויים פנימיים',
 tracking:'מעקב',missing_plugins:'תוספים חסרים',versions:'גרסאות',last:'אחרון',no_data:'אין נתון',no_event:'אין אירוע',
 permissions_ok:'ההרשאות המרכזיות תקינות',missing_permissions:'הרשאות חסרות',open_snapshot_browser:'פתח דפדפן נקודות שחזור',
 restore_internal_backup:'שחזור גיבוי פנימי',restore_internal_confirm:'לשחזר את הגיבוי הפנימי הזה? הנתונים הנוכחיים יוחלפו.',
@@ -103,7 +103,7 @@ restore_selected:'Restore selected',all_restore_points:'All restore points',prev
 export_timeline:'Export Timeline',choose_export:'Choose what to export to a JSON file.',filtered_view:'Filtered view',
 import_timeline:'Import Timeline',merge_import_confirm:'Merge this Timeline file with the existing data?',import_done:'Import completed',
 invalid_timeline_file:'Invalid Timeline file',read_file_failed:'Could not read the file',export_saved:'Export saved',export_failed:'Export failed',
-diagnostics_title:'Diagnostics',health:'Health',storage:'Storage',last_snapshot:'Last restore point',internal_backups:'Internal backups',
+diagnostics_title:'Diagnostics',health:'Health',storage:'Storage',last_record_error:'Last recording error',last_snapshot:'Last restore point',internal_backups:'Internal backups',
 tracking:'Tracking',missing_plugins:'Missing plugins',versions:'versions',last:'Last',no_data:'No data',no_event:'No event',
 permissions_ok:'Core permissions are available',missing_permissions:'Missing permissions',open_snapshot_browser:'Open restore point browser',
 restore_internal_backup:'Restore internal backup',restore_internal_confirm:'Restore this internal backup? Current data will be replaced.',
@@ -1081,6 +1081,7 @@ function renderAnalyticsScreen(){
 async function renderDiagnosticsScreen(){
   const host=$('diagnosticsContent');if(!host)return;host.innerHTML='';
   const perms=await call('app.getGrantedPermissions'),backups=await call('fs.listDir',{path:'backups'});
+  health=await get(HEALTH,health);
   const ps=perms.success&&perms.data&&Array.isArray(perms.data.permissions)?perms.data.permissions:[];
   const required=['app.info.read','app.shortcuts','app.run_on_startup','app.background_keep_alive','app.startup_contributions','history.read','reader.open','workspace.read','workspace.manage','navigation.write','plugin.open_other','notifications.send','fs.user_files.read','fs.user_files.write','published_data.write','plugin.storage.read','plugin.storage.write','events.subscribe:navigation.changed','events.subscribe:reader.current_book_changed','events.subscribe:reader.current_ref_changed','events.subscribe:workspace.changed','events.subscribe:theme.changed','ui.feedback','events.subscribe:settings.changed'];
   const permissionLabelsEn={'app.info.read':'Read app information','app.shortcuts':'Keyboard shortcuts','app.run_on_startup':'Launch with Otzaria','app.background_keep_alive':'Background activity','app.startup_contributions':'Startup services','history.read':'Read history','reader.open':'Open books','workspace.read':'Read workspaces','workspace.manage':'Manage workspaces','navigation.write':'Navigate within the app','plugin.open_other':'Open other plugins','notifications.send':'Send notifications','fs.user_files.read':'Read user files','fs.user_files.write':'Save user files','published_data.write':'Publish plugin data','plugin.storage.read':'Read plugin storage','plugin.storage.write':'Write plugin storage','events.subscribe:navigation.changed':'Track navigation','events.subscribe:reader.current_book_changed':'Track book changes','events.subscribe:reader.current_ref_changed':'Track reading location','events.subscribe:workspace.changed':'Track workspace changes','events.subscribe:theme.changed':'Track theme changes','ui.feedback':'Send feedback','events.subscribe:settings.changed':'Track settings changes'};
@@ -1103,6 +1104,9 @@ async function renderDiagnosticsScreen(){
   healthSec.list.appendChild(makeNativeRow({icon:'history_24_regular',title:tr('last_snapshot'),subtitle:lastSnap?fmtDate(lastSnap)+' '+fmt(lastSnap):tr('no_data'),trailing:lastSnap&&now-lastSnap<35*60000?'✓':'!'}));
   healthSec.list.appendChild(makeNativeRow({icon:'archive_24_regular',title:tr('internal_backups'),subtitle:backupEntries.length+' '+tr('versions'),trailing:health.lastBackupAt?fmtDate(health.lastBackupAt)+' · '+fmt(health.lastBackupAt):''}));
   healthSec.list.appendChild(makeNativeRow({icon:'pulse_24_regular',title:tr('tracking'),subtitle:health.lastEventAt?tr('last')+' '+fmtDate(health.lastEventAt)+' · '+fmt(health.lastEventAt):tr('no_event'),trailing:health.lastEventType||'—'}));
+  if(health.lastRecordErrorAt&&health.lastRecordErrorAt>=Number(health.lastEventAt||0)){
+    healthSec.list.appendChild(makeNativeRow({icon:'warning_24_regular',title:tr('last_record_error'),subtitle:String(health.lastRecordError||''),trailing:fmtDate(health.lastRecordErrorAt)+' · '+fmt(health.lastRecordErrorAt)}));
+  }
   healthSec.list.appendChild(makeNativeRow({icon:'puzzle_piece_24_regular',title:tr('missing_plugins'),subtitle:missingPluginIds().join(', '),trailing:String(missingPluginIds().length),action:missingPluginIds().length?showMigrationManager:null,buttonLabel:tr('missing_plugin_mapping')}));
   host.appendChild(healthSec.section);
 
