@@ -110,3 +110,15 @@ test('keeps recording after a recording task fails', async () => {
   await settle();
   assert.equal(storedEvents(host).length, 1);
 });
+
+test('persists the open tool tabs only when they change', async () => {
+  const host = await bootBackground();
+  const writes = () => host.calls.filter(c => c.method === 'storage.set' && c.params.key === 'timeline.tool_state.v1').length;
+  const afterBoot = writes();
+  await host.advance(60 * 1000);
+  assert.equal(writes(), afterBoot);
+  host.state.reader = { openTabs: [{ id: 't1', toolId: 'other-plugin' }] };
+  await host.advance(5 * 1000);
+  assert.equal(writes(), afterBoot + 1);
+  assert.deepEqual(host.storage.get('timeline.tool_state.v1').open, ['other-plugin|']);
+});

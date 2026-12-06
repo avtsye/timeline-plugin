@@ -14,7 +14,7 @@ const TOOL_POLL_MS=5000;
 const BACKUP_GAP=30*60*1000;
 const STALE_SNAPSHOT=35*60*1000;
 const RETENTION_CHECK_GAP=60*60*1000;
-let q=Promise.resolve(),wired=false,pollTimer=null,knownToolTabs=new Set(),toolBaselineReady=false,lastHealthTick=0,bootPrivacyCleared=false,lastSearchSignatures=null;
+let q=Promise.resolve(),wired=false,pollTimer=null,knownToolTabs=new Set(),toolBaselineReady=false,lastHealthTick=0,bootPrivacyCleared=false,lastSearchSignatures=null,toolStatePersisted=false;
 
 const call=async(m,p={})=>{try{return await Otzaria.call(m,p)}catch(_){return{success:false,data:null}}};
 const get=async(k,f)=>{const r=await call('storage.get',{key:k});return r&&r.success&&r.data!=null?r.data:f};
@@ -79,8 +79,9 @@ async function detectToolTabs(){
     const kind=toolKind(t.toolId);
     if(toolBaselineReady&&!knownToolTabs.has(key)&&((kind==='plugin'&&settings.trackPlugins!==false)||(kind==='tool'&&settings.trackTools!==false)))record(kind,{toolId:t.toolId,title:t.book||t.bookId||t.toolId});
   }
+  const changed=!toolStatePersisted||current.size!==knownToolTabs.size||[...current].some(k=>!knownToolTabs.has(k));
   knownToolTabs=current;toolBaselineReady=true;
-  await set(TOOL_STATE,{open:[...current],updatedAt:Date.now()});
+  if(changed){await set(TOOL_STATE,{open:[...current],updatedAt:Date.now()});toolStatePersisted=true}
 }
 
 async function snapshot(force=false){
