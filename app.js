@@ -592,13 +592,49 @@ async function renameSession(s){
   if(next.trim())names[s.id]=next.trim();else delete names[s.id];
   await set(NAMES,names);render();
 }
+// Every change to the stored events and snapshots goes through historyStore.
+// Each function updates the in-memory lists and returns false if storage
+// rejected the write.
+const writeOk=results=>!results.some(r=>r&&r.success===false);
+const historyStore={
+  async removeEvents(removed){
+    const ids=new Set(removed.map(e=>e.id));
+    const next=events.filter(e=>!ids.has(e.id));
+    if(!writeOk([await set(EVENTS,next)]))return false;
+    events=next;return true;
+  },
+  async addSnapshot(snap){
+    const next=Core.applyOpToSnapshots(snaps,{kind:'addSnapshot',snap});
+    if(!writeOk([await set(SNAPS,next)]))return false;
+    snaps=next;return true;
+  },
+  async importMerge(incomingEvents,incomingSnaps){
+    const nextEvents=mergeById(events,incomingEvents),nextSnaps=mergeById(snaps,incomingSnaps);
+    if(!writeOk(await Promise.all([set(EVENTS,nextEvents),set(SNAPS,nextSnaps)])))return false;
+    events=nextEvents;snaps=nextSnaps;return true;
+  },
+  async replaceAll(nextEvents,nextSnaps){
+    if(!writeOk(await Promise.all([set(EVENTS,nextEvents),set(SNAPS,nextSnaps)])))return false;
+    events=nextEvents;snaps=nextSnaps;return true;
+  },
+  async clearAll(){
+    if(!writeOk(await Promise.all([set(EVENTS,[]),set(SNAPS,[])])))return false;
+    events=[];snaps=[];return true;
+  },
+  async applyLimits(){
+    const next=Core.applyLimits(events,snaps,settings,Date.now());
+    const writes=[];
+    if(next.events.length!==events.length)writes.push(set(EVENTS,next.events));
+    if(next.snaps.length!==snaps.length)writes.push(set(SNAPS,next.snaps));
+    if(!writes.length)return true;
+    if(!writeOk(await Promise.all(writes)))return false;
+    events=next.events;snaps=next.snaps;return true;
+  }
+};
 async function removeHistoryEvents(predicate){
   const removed=events.filter(predicate);
   if(!removed.length)return 0;
-  const next=events.filter(e=>!predicate(e));
-  const result=await set(EVENTS,next);
-  if(result&&result.success===false){await notify(currentLang==='he'?'שמירת המחיקה נכשלה':'Could not save deletion','error');return 0}
-  events=next;
+  if(!await historyStore.removeEvents(removed)){await notify(currentLang==='he'?'שמירת המחיקה נכשלה':'Could not save deletion','error');return 0}
   removed.forEach(e=>favorites.delete(e.id));
   const remainingSessions=new Set(events.map(e=>e.sessionId));
   for(const id of [...pinned])if(!remainingSessions.has(id))pinned.delete(id);
@@ -1504,8 +1540,8 @@ async function createSnapshot(renderAfter=true,showNotice=true){
   const[rs,ws]=await Promise.all([call('reader.getCurrentState'),call('workspace.getActive')]);
   if(!rs.success||!rs.data){if(showNotice)await notify(tr('snapshot_create_failed'),'error');return null}
   const snap={id:'snap-'+Date.now().toString(36),time:Date.now(),workspace:ws.success?ws.data:null,active:{bookUid:rs.data.bookUid,bookId:rs.data.currentBookId,index:rs.data.currentIndex},tabs:rs.data.openTabs||[]};
-  snaps.push(snap);if(snaps.length>300)snaps.splice(0,snaps.length-300);
-  await set(SNAPS,snaps);if(renderAfter)render();if(showNotice)await notify(tr('snapshot_saved'),'success');await publishHomepageState();return snap;
+  if(!await historyStore.addSnapshot(snap)){if(showNotice)await notify(tr('snapshot_create_failed'),'error');return null}
+  if(renderAfter)render();if(showNotice)await notify(tr('snapshot_saved'),'success');await publishHomepageState();return snap;
 }
 async function performRestoreSnapshot(s,selectedBookKeys=null){
   const keys=selectedBookKeys?new Set(selectedBookKeys.map(String)):null;
@@ -1632,12 +1668,12 @@ async function importData(){
     const data=JSON.parse(read.data);
     if(!data||data.plugin!=='timeline-plugin'||!Array.isArray(data.events))throw new Error('bad');
     if(!await askConfirm(tr('merge_import_confirm')))return;
-    events=mergeById(events,data.events);snaps=mergeById(snaps,data.snaps||data.snapshots||[]);
+    if(!await historyStore.importMerge(data.events,data.snaps||data.snapshots||[]))throw new Error('history write failed');
     if(data.settings)settings=Object.assign(settings,data.settings);
     pinned=new Set([...pinned,...(data.pins||[])]);collapsed=new Set([...collapsed,...(data.collapsed||[])]);favorites=new Set([...favorites,...(data.favorites||[])]);
     names=Object.assign({},names,data.names||{});sessionNotes=Object.assign({},sessionNotes,data.sessionNotes||{});pluginMigrations=Object.assign({},pluginMigrations,data.pluginMigrations||{});
     if(Array.isArray(data.savedFilters))savedFilters=[...savedFilters,...data.savedFilters].slice(-30);
-    await Promise.all([set(EVENTS,events),set(SNAPS,snaps),set(SETTINGS,settings),set(NOTES,sessionNotes),set(MIGRATIONS,pluginMigrations),set(SAVED_FILTERS,savedFilters),persistMeta()]);
+    await Promise.all([set(SETTINGS,settings),set(NOTES,sessionNotes),set(MIGRATIONS,pluginMigrations),set(SAVED_FILTERS,savedFilters),persistMeta()]);
     rebuildEventIndex();lastRenderSignature='';await resolveLanguage();await registerLocalizedShortcuts();applyTranslations();sync();render();await publishHomepageState();await notify(tr('import_done'),'success');
   }catch(_){await notify(tr('invalid_timeline_file'),'error')}
 }
@@ -1648,8 +1684,8 @@ async function restoreInternalBackup(path){
   try{
     const data=JSON.parse(read.data.content);
     if(!Array.isArray(data.events)||!Array.isArray(data.snaps))throw new Error('bad');
-    events=data.events;snaps=data.snaps;if(data.settings)settings=Object.assign(settings,data.settings);
-    await Promise.all([set(EVENTS,events),set(SNAPS,snaps),set(SETTINGS,settings)]);
+    if(!await historyStore.replaceAll(data.events,data.snaps))throw new Error('history write failed');
+    if(data.settings){settings=Object.assign(settings,data.settings);await set(SETTINGS,settings)}
     rebuildEventIndex();lastRenderSignature='';await resolveLanguage();applyTranslations();sync();render();await publishHomepageState();await notify(tr('backup_restored'),'success');
   }catch(_){await notify(tr('backup_invalid'),'error')}
 }
@@ -2041,30 +2077,12 @@ $('snapshotBtn').onclick=()=>createSnapshot(true,true);
 $('exportBtn').onclick=showExportDialog;
 $('importBtn').onclick=importData;
 $('deleteRangeBtn').onclick=deleteDateRange;
-$('clearBtn').onclick=async()=>{if(await askConfirm(tr('clear_all_confirm'),{danger:true})){events=[];snaps=[];pinned.clear();collapsed.clear();favorites.clear();names={};sessionNotes={};await Promise.all([set(EVENTS,[]),set(SNAPS,[]),set(NOTES,{}),persistMeta()]);render();await publishHomepageState();await notify(tr('timeline_cleared'),'success')}};
+$('clearBtn').onclick=async()=>{if(await askConfirm(tr('clear_all_confirm'),{danger:true})){if(!await historyStore.clearAll()){await notify(currentLang==='he'?'ניקוי ציר הזמן נכשל':'Could not clear the timeline','error');return}pinned.clear();collapsed.clear();favorites.clear();names={};sessionNotes={};await Promise.all([set(NOTES,{}),persistMeta()]);render();await publishHomepageState();await notify(tr('timeline_cleared'),'success')}};
 
 async function applyStorageLimitsNow(){
-  const max=Math.max(500,Math.min(50000,Number(settings.maxEvents)||5000));
-  const days=Number(settings.retentionDays);
-  let nextEvents=Array.isArray(events)?events.slice():[];
-  let nextSnaps=Array.isArray(snaps)?snaps.slice():[];
-  if(nextEvents.length>max)nextEvents=nextEvents.slice(nextEvents.length-max);
-  if(Number.isFinite(days)&&days>0){
-    const cutoff=Date.now()-days*86400000;
-    nextEvents=nextEvents.filter(e=>Number(e.time||0)>=cutoff);
-    nextSnaps=nextSnaps.filter(s=>Number(s.time||0)>=cutoff);
-  }
-  const changedEvents=nextEvents.length!==events.length;
-  const changedSnaps=nextSnaps.length!==snaps.length;
-  events=nextEvents;snaps=nextSnaps;
-  if(changedEvents||changedSnaps){
-    const writes=[];
-    if(changedEvents)writes.push(set(EVENTS,events));
-    if(changedSnaps)writes.push(set(SNAPS,snaps));
-    const results=await Promise.all(writes);
-    if(results.some(r=>r&&r.success===false))return false;
-    rebuildEventIndex();
-  }
+  const before=events.length+snaps.length;
+  if(!await historyStore.applyLimits())return false;
+  if(events.length+snaps.length!==before)rebuildEventIndex();
   return true;
 }
 $('saveSettings').onclick=async()=>{
