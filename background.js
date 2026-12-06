@@ -14,11 +14,17 @@ const TOOL_POLL_MS=5000;
 const BACKUP_GAP=30*60*1000;
 const STALE_SNAPSHOT=35*60*1000;
 const RETENTION_CHECK_GAP=60*60*1000;
-let q=Promise.resolve(),wired=false,pollTimer=null,knownToolTabs=new Set(),toolBaselineReady=false,lastHealthTick=0,bootPrivacyCleared=false,lastSearchSignatures=null;
+let q=Promise.resolve(),wired=false,pollTimer=null,knownToolTabs=new Set(),toolBaselineReady=false,lastHealthTick=0,bootPrivacyCleared=false,lastSearchSignatures=null,toolStatePersisted=false;
 
 const call=async(m,p={})=>{try{return await Otzaria.call(m,p)}catch(_){return{success:false,data:null}}};
 const get=async(k,f)=>{const r=await call('storage.get',{key:k});return r&&r.success&&r.data!=null?r.data:f};
 const set=(k,v)=>call('storage.set',{key:k,value:v});
+// The health record is kept in memory and written in batches: it changes on
+// every recorded event, but only the diagnostics screen reads it.
+let healthCache=null,healthDirty=false;
+async function loadHealth(){if(!healthCache)healthCache=Object.assign({},await get(HEALTH,{}));return healthCache}
+async function updateHealth(patch,flushNow=false){await loadHealth();Object.assign(healthCache,patch);healthDirty=true;if(flushNow)await flushHealth()}
+async function flushHealth(){if(!healthDirty||!healthCache)return;healthDirty=false;await set(HEALTH,{...healthCache})}
 async function bgLanguage(){
   const s=await get(SETTINGS,{});
   if(s.language&&s.language!=='auto')return s.language==='en'?'en':'he';
@@ -51,27 +57,17 @@ async function registerLocalizedShortcuts(){
   await call('app.registerShortcut',{id:'save-timeline-snapshot',label:await bgText('saveSnapshot'),key:'ctrl+alt+s',command:'saveTimelineSnapshot'});
 }
 const clean=o=>{const x={};for(const k of ['book','bookId','bookUid','id','type','source','index','currentBook','currentBookId','currentIndex','currentRef','screen','workspaceId','workspaceName','toolId','title','query','ref','key','newValue'])if(o&&o[k]!=null)x[k]=o[k];return x};
+const tabList=state=>Array.isArray(state&&state.openTabs)?state.openTabs.filter(t=>t&&typeof t==='object'):[];
 const bookKey=d=>d.bookUid||d.currentBookId||d.bookId||d.currentBook||d.book||d.toolId||'';
 
 function toolKind(id){return id&&id.startsWith('builtin.')?'tool':'plugin'}
-function toolLabel(id){if(!id)return'כלי';return id.startsWith('builtin.')?'כלי: '+id.slice(8):'תוסף: '+id}
-function label(type,d){
-  if(type==='book'||type==='ref')return d.currentBook||d.book||d.currentBookId||d.bookId||'ספר';
-  if(type==='workspace')return'שולחן עבודה';
-  if(type==='navigation')return'מעבר '+(d.screen||'');
-  if(type==='find')return'מסך האיתור';
-  if(type==='search')return'חיפוש'+(d.query?': '+d.query:'');
-  if(type==='setting')return'שינוי הגדרה'+(d.key?': '+d.key:'');
-  if(type==='plugin'||type==='tool')return toolLabel(d.toolId);
-  return'פעילות';
-}
 async function notify(message,type='info'){const s=await get(SETTINGS,{});if(s.inAppNotifications===false)return;await call('notifications.showInApp',{message,type})}
 async function currentState(){const rs=await call('reader.getCurrentState');return rs.success&&rs.data?rs.data:null}
 
 async function detectToolTabs(){
   const settings=Object.assign({trackPlugins:true,trackTools:true},await get(SETTINGS,{}));
   const state=await currentState();if(!state)return;
-  const tabs=(state.openTabs||[]).filter(t=>t&&t.toolId&&!t.isSelf&&t.toolId!=='timeline-plugin');
+  const tabs=tabList(state).filter(t=>t.toolId&&!t.isSelf&&t.toolId!=='timeline-plugin');
   const current=new Set();
   for(const t of tabs){
     const key=t.toolId+'|'+(t.book||t.bookId||'');
@@ -79,22 +75,33 @@ async function detectToolTabs(){
     const kind=toolKind(t.toolId);
     if(toolBaselineReady&&!knownToolTabs.has(key)&&((kind==='plugin'&&settings.trackPlugins!==false)||(kind==='tool'&&settings.trackTools!==false)))record(kind,{toolId:t.toolId,title:t.book||t.bookId||t.toolId});
   }
+  const changed=!toolStatePersisted||current.size!==knownToolTabs.size||[...current].some(k=>!knownToolTabs.has(k));
   knownToolTabs=current;toolBaselineReady=true;
-  await set(TOOL_STATE,{open:[...current],updatedAt:Date.now()});
+  if(changed){await set(TOOL_STATE,{open:[...current],updatedAt:Date.now()});toolStatePersisted=true}
 }
 
+// Time of the newest stored snapshot, so that recording an event does not
+// have to read the whole snapshot list to decide whether a new one is due.
+let lastSnapshotTime=null;
+const newestSnapshotTime=list=>Array.isArray(list)&&list.length?Number(list[list.length-1].time||0):0;
+async function knownLastSnapshotTime(){
+  if(lastSnapshotTime===null)lastSnapshotTime=newestSnapshotTime(await get(SNAPS,[]));
+  return lastSnapshotTime;
+}
 async function snapshot(force=false){
-  const now=Date.now(),raw=await get(SNAPS,[]),list=Array.isArray(raw)?raw:[];
-  if(!force&&list.length&&now-(list[list.length-1].time||0)<SNAP_GAP)return null;
+  const now=Date.now();
+  if(!force&&now-await knownLastSnapshotTime()<SNAP_GAP)return null;
   const[rs,ws]=await Promise.all([call('reader.getCurrentState'),call('workspace.getActive')]);
   if(!rs.success||!rs.data){
-    await set(HEALTH,{...(await get(HEALTH,{})),lastSnapshotErrorAt:now,lastSnapshotError:'reader.getCurrentState unavailable'});
+    await updateHealth({lastSnapshotErrorAt:now,lastSnapshotError:'reader.getCurrentState unavailable'});
     return null;
   }
-  const tabs=(rs.data.openTabs||[]).map(t=>({id:t.id,toolId:t.toolId,isSelf:t.isSelf,type:t.type,source:t.source,bookId:t.bookId,bookUid:t.bookUid,book:t.book,index:t.index,currentRef:t.currentRef}));
+  const tabs=tabList(rs.data).map(t=>({id:t.id,toolId:t.toolId,isSelf:t.isSelf,type:t.type,source:t.source,bookId:t.bookId,bookUid:t.bookUid,book:t.book,index:t.index,currentRef:t.currentRef}));
   const snap={id:'snap-'+now.toString(36),time:now,workspace:ws.success?ws.data:null,active:{bookUid:rs.data.bookUid,bookId:rs.data.currentBookId,index:rs.data.currentIndex},tabs};
+  const raw=await get(SNAPS,[]),list=Array.isArray(raw)?raw:[];
   list.push(snap);if(list.length>300)list.splice(0,list.length-300);await set(SNAPS,list);
-  await set(HEALTH,{...(await get(HEALTH,{})),lastSnapshotAt:now,lastSnapshotError:null});
+  lastSnapshotTime=now;
+  await updateHealth({lastSnapshotAt:now,lastSnapshotError:null});
   return snap;
 }
 
@@ -169,11 +176,11 @@ async function archiveExpired(expiredEvents,expiredSnaps=[]){
   await call('fs.writeFile',{path:'backups/archive-summary.json',content:JSON.stringify(merged)});
 }
 async function applyRetention(force=false){
-  const now=Date.now(),health=await get(HEALTH,{});
-  if(!force&&now-Number(health.lastRetentionAt||0)<RETENTION_CHECK_GAP)return;
+  const now=Date.now(),health=await loadHealth();
+  if(!force&&now-Number(health.lastRetentionAt||0)<RETENTION_CHECK_GAP)return false;
   const settings=Object.assign({retentionDays:180},await get(SETTINGS,{}));
   const days=Number(settings.retentionDays||0);
-  if(days<=0){await set(HEALTH,{...health,lastRetentionAt:now});return}
+  if(days<=0){await updateHealth({lastRetentionAt:now});return true}
   const cutoff=now-days*86400000;
   const [rawEvents,rawSnaps]=await Promise.all([get(EVENTS,[]),get(SNAPS,[])]);
   const allEvents=Array.isArray(rawEvents)?rawEvents:[],allSnaps=Array.isArray(rawSnaps)?rawSnaps:[];
@@ -186,7 +193,8 @@ async function applyRetention(force=false){
       set(SNAPS,allSnaps.filter(s=>Number(s.time||0)>=cutoff))
     ]);
   }
-  await set(HEALTH,{...(await get(HEALTH,{})),lastRetentionAt:now,lastRetentionRemovedEvents:expiredEvents.length,lastRetentionRemovedSnapshots:expiredSnaps.length,retentionDays:days});
+  await updateHealth({lastRetentionAt:now,lastRetentionRemovedEvents:expiredEvents.length,lastRetentionRemovedSnapshots:expiredSnaps.length,retentionDays:days});
+  return true;
 }
 async function writeSummaryArchive(events,snaps,settings){
   if(settings.summaryArchiveEnabled===false)return;
@@ -198,44 +206,52 @@ async function writeSummaryArchive(events,snaps,settings){
 
 async function rotateBackups(force=false){
   const now=Date.now(),last=await get(LAST_BACKUP,0);
-  if(!force&&now-Number(last||0)<BACKUP_GAP)return;
+  if(!force&&now-Number(last||0)<BACKUP_GAP)return false;
   const[events,snaps,settings]=await Promise.all([get(EVENTS,[]),get(SNAPS,[]),get(SETTINGS,{})]);
   const payload=JSON.stringify({schemaVersion:1,createdAt:new Date(now).toISOString(),events,snaps,settings});
   const name='backups/backup-'+now+'.json';
   const wr=await call('fs.writeFile',{path:name,content:payload});
   await writeSummaryArchive(events,snaps,settings);
-  if(!wr.success)return;
+  if(!wr.success)return false;
   const list=await call('fs.listDir',{path:'backups'});
   if(list.success&&list.data&&Array.isArray(list.data.entries)){
     const files=list.data.entries.filter(x=>x.type==='file'&&/^backup-\d+\.json$/.test(x.name)).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
     while(files.length>5){const x=files.shift();await call('fs.deleteEntry',{path:x.path})}
   }
   await set(LAST_BACKUP,now);
-  await set(HEALTH,{...(await get(HEALTH,{})),lastBackupAt:now});
+  await updateHealth({lastBackupAt:now});
+  return true;
 }
 
 async function checkHealth(force=false){
   const now=Date.now();
   if(!force&&now-lastHealthTick<60000)return;
   lastHealthTick=now;
-  const[perms,snaps,health]=await Promise.all([call('app.getGrantedPermissions'),get(SNAPS,[]),get(HEALTH,{})]);
+  const[perms,snaps,health]=await Promise.all([call('app.getGrantedPermissions'),get(SNAPS,[]),loadHealth()]);
   const ps=perms.success&&perms.data&&Array.isArray(perms.data.permissions)?perms.data.permissions:[];
   const missing=['app.run_on_startup','app.background_keep_alive'].filter(x=>!ps.includes(x));
-  const lastSnap=Array.isArray(snaps)&&snaps.length?Number(snaps[snaps.length-1].time||0):0;
-  const h={...health,lastHealthCheckAt:now,missingPermissions:missing,lastSnapshotAt:lastSnap||health.lastSnapshotAt||0};
-  await set(HEALTH,h);
+  const lastSnap=newestSnapshotTime(snaps);
+  // The timeline page can add snapshots too; pick those up here, once a minute.
+  if(Array.isArray(snaps))lastSnapshotTime=lastSnap;
   const lastWarn=Number(health.lastWarningAt||0);
+  await updateHealth({lastHealthCheckAt:now,missingPermissions:missing,lastSnapshotAt:lastSnap||health.lastSnapshotAt||0});
   if(missing.length&&now-lastWarn>6*60*60*1000){
     await notify(await bgText('trackingIncomplete'),'error');
-    h.lastWarningAt=now;await set(HEALTH,h);
+    await updateHealth({lastWarningAt:now});
   }else if(lastSnap&&Number(health.lastEventAt||0)>lastSnap&&now-lastSnap>STALE_SNAPSHOT&&now-lastWarn>60*60*1000){
     await notify(await bgText('snapshotStale'),'error');
-    h.lastWarningAt=now;await set(HEALTH,h);
+    await updateHealth({lastWarningAt:now});
   }
 }
 
+// Every task that reads and rewrites stored history runs through this queue,
+// so two of them never interleave inside the background page.
+function enqueue(label,task){
+  q=q.then(task).catch(err=>reportRecordError(label,err));
+  return q;
+}
 function record(type,p){
-  q=q.then(async()=>{
+  return enqueue(type,async()=>{
     const settings=Object.assign({
       paused:false,maxEvents:5000,trackBooks:true,trackRefs:true,trackPlugins:true,trackTools:true,trackWorkspaces:true,trackNavigation:true,
       trackFind:true,trackSearches:true,trackSettingsChanges:true,pauseUntil:0,pauseUntilRestart:false
@@ -250,19 +266,37 @@ function record(type,p){
     const prev=list[list.length-1];
     const same=prev&&prev.type===type&&bookKey(prev.data||{})===bookKey(d)&&now-(prev.endTime||prev.time)<MERGE_GAP;
     if(same&&new Date(prev.time).toDateString()===new Date(now).toDateString()&&['book','ref','navigation'].includes(type)){
-      prev.endTime=now;prev.count=(prev.count||1)+1;prev.data=Object.assign({},prev.data,d);prev.label=label(type,prev.data);
+      prev.endTime=now;prev.count=(prev.count||1)+1;prev.data=Object.assign({},prev.data,d);delete prev.label;
     }else{
       const sid=prev&&now-(prev.endTime||prev.time)<SESSION_GAP?prev.sessionId:'s-'+now.toString(36);
-      list.push({id:'e-'+now.toString(36)+'-'+Math.random().toString(36).slice(2,6),time:now,endTime:now,type,label:label(type,d),sessionId:sid,count:1,data:d});
+      list.push({id:'e-'+now.toString(36)+'-'+Math.random().toString(36).slice(2,6),time:now,endTime:now,type,sessionId:sid,count:1,data:d});
     }
     const max=Math.max(500,Math.min(50000,Number(settings.maxEvents)||5000));if(list.length>max)list.splice(0,list.length-max);
     await set(EVENTS,list);
-    await set(HEALTH,{...(await get(HEALTH,{})),lastEventAt:now,lastEventType:type});
+    await updateHealth({lastEventAt:now,lastEventType:type});
+    backupPending=retentionPending=true;
     await snapshot(type==='workspace');
-    await rotateBackups(false);
-    await applyRetention(false);
   });
-  return q;
+}
+// Backups and retention only have work to do after something was recorded,
+// as before, when they ran from record(): an idle Otzaria writes nothing.
+let backupPending=false,retentionPending=false;
+function runMaintenance(){
+  if(!backupPending&&!retentionPending)return q;
+  return enqueue('maintenance',async()=>{
+    if(backupPending&&await rotateBackups(false))backupPending=false;
+    if(retentionPending&&await applyRetention(false))retentionPending=false;
+  });
+}
+function takeSnapshot(force){
+  let snap=null;
+  return enqueue('snapshot',async()=>{snap=await snapshot(force)}).then(()=>snap);
+}
+async function reportRecordError(type,err){
+  try{
+    const message=String(err&&err.message||err).slice(0,500);
+    await updateHealth({lastRecordErrorAt:Date.now(),lastRecordErrorType:type,lastRecordError:message},true);
+  }catch(_){}
 }
 
 
@@ -294,7 +328,12 @@ async function startPolling(){
   if(!toolBaselineReady&&saved&&Array.isArray(saved.open)){knownToolTabs=new Set(saved.open);toolBaselineReady=true}
   await detectToolTabs();
   await detectSearches();
-  pollTimer=setInterval(async()=>{await detectToolTabs();await detectSearches();await checkHealth()},TOOL_POLL_MS);
+  const tick=async()=>{
+    try{await detectToolTabs();await detectSearches();await runMaintenance();await checkHealth();await flushHealth()}
+    catch(err){await reportRecordError('poll',err)}
+    finally{pollTimer=setTimeout(tick,TOOL_POLL_MS)}
+  };
+  pollTimer=setTimeout(tick,TOOL_POLL_MS);
 }
 function wire(){
   if(wired)return;wired=true;
@@ -310,14 +349,14 @@ function wire(){
   });
   Otzaria.on('reader.current_book_changed',p=>{record('book',p);detectToolTabs()});
   Otzaria.on('reader.current_ref_changed',p=>record('ref',p));
-  Otzaria.on('workspace.changed',p=>{record('workspace',p);detectToolTabs();snapshot(true)});
+  Otzaria.on('workspace.changed',p=>{record('workspace',p);detectToolTabs();takeSnapshot(true)});
   // Workspace changes can affect the active book even without a book-change notification.
-  Otzaria.on('plugin.resumed',()=>{detectToolTabs();snapshot(false)});
+  Otzaria.on('plugin.resumed',()=>{detectToolTabs();takeSnapshot(false)});
   Otzaria.on('settings.changed',p=>record('setting',p));
   Otzaria.on('app.command',async p=>{
     if(!p)return;
     if(p.command==='openTimeline')await call('plugin.openSelf',{param:{view:'timeline'}});
-    if(p.command==='saveTimelineSnapshot'){const s=await snapshot(true);if(s)await notify(await bgText('snapshotSaved'),'success')}
+    if(p.command==='saveTimelineSnapshot'){const s=await takeSnapshot(true);if(s)await notify(await bgText('snapshotSaved'),'success')}
   });
 }
 Otzaria.on('plugin.boot',async()=>{
@@ -328,10 +367,9 @@ Otzaria.on('plugin.boot',async()=>{
   }
   wire();
   await registerLocalizedShortcuts();
-  await snapshot(false);
-  await rotateBackups(false);
-  await applyRetention(true);
+  await enqueue('boot',async()=>{await snapshot(false);await rotateBackups(false);await applyRetention(true)});
   await checkHealth(true);
+  await flushHealth();
   await startPolling();
 });
 })();

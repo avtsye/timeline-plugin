@@ -43,6 +43,9 @@ jobs:
       - name: Runtime smoke
         run: node tests/runtime-smoke.js
 
+      - name: Behaviour tests
+        run: node --test tests/*.test.js
+
       - name: CSS architecture audit
         run: |
           node <<'NODE'
