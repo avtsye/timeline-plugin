@@ -1,0 +1,99 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createHost, settle } = require('./helpers/host');
+
+const EVENTS = 'timeline.events.v2';
+const SNAPS = 'timeline.snapshots.v1';
+const HEALTH = 'timeline.health.v1';
+const MIN = 60 * 1000;
+const DAY = 24 * 60 * MIN;
+
+async function bootBackground(options) {
+  const host = createHost(options);
+  host.load('background.js');
+  await host.emit('plugin.boot', {});
+  await settle();
+  return host;
+}
+
+function storedEvents(host) {
+  return host.storage.get(EVENTS) || [];
+}
+
+test('records a book change as an event', async () => {
+  const host = await bootBackground();
+  await host.emit('reader.current_book_changed', { currentBook: 'בראשית', currentBookId: 'b1' });
+  await settle();
+  const events = storedEvents(host);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'book');
+  assert.equal(events[0].data.currentBookId, 'b1');
+});
+
+test('merges repeated activity in the same book within two minutes', async () => {
+  const host = await bootBackground();
+  await host.emit('reader.current_book_changed', { currentBook: 'בראשית', currentBookId: 'b1' });
+  await settle();
+  await host.advance(MIN);
+  await host.emit('reader.current_book_changed', { currentBook: 'בראשית', currentBookId: 'b1' });
+  await settle();
+  const events = storedEvents(host);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].count, 2);
+  assert.equal(events[0].endTime - events[0].time, MIN);
+});
+
+test('starts a new session after thirty minutes of inactivity', async () => {
+  const host = await bootBackground();
+  await host.emit('reader.current_book_changed', { currentBook: 'א', currentBookId: 'a' });
+  await settle();
+  await host.advance(5 * MIN);
+  await host.emit('reader.current_book_changed', { currentBook: 'ב', currentBookId: 'b' });
+  await settle();
+  await host.advance(31 * MIN);
+  await host.emit('reader.current_book_changed', { currentBook: 'ג', currentBookId: 'c' });
+  await settle();
+  const [first, second, third] = storedEvents(host);
+  assert.equal(first.sessionId, second.sessionId);
+  assert.notEqual(second.sessionId, third.sessionId);
+});
+
+test('does not record while tracking is paused', async () => {
+  const host = await bootBackground({ storage: { 'timeline.settings.v1': { paused: true } } });
+  await host.emit('reader.current_book_changed', { currentBook: 'א', currentBookId: 'a' });
+  await settle();
+  assert.equal(storedEvents(host).length, 0);
+});
+
+test('retention archives expired events before removing them', async () => {
+  const now = Date.UTC(2026, 11, 7, 10, 0, 0);
+  const old = { id: 'e-old', time: now - 200 * DAY, endTime: now - 200 * DAY, type: 'book', sessionId: 's-old', count: 1, data: { currentBook: 'ישן', currentBookId: 'old' } };
+  const fresh = { id: 'e-new', time: now - DAY, endTime: now - DAY, type: 'book', sessionId: 's-new', count: 1, data: { currentBook: 'חדש', currentBookId: 'new' } };
+  const host = await bootBackground({ now, storage: { [EVENTS]: [old, fresh], 'timeline.settings.v1': { retentionDays: 180 } } });
+  assert.deepEqual(storedEvents(host).map(e => e.id), ['e-new']);
+  const archive = JSON.parse(host.files.get('backups/archive-summary.json'));
+  const archivedDay = Object.values(archive.archivedDays)[0];
+  assert.equal(archivedDay.events, 1);
+  assert.deepEqual(archivedDay.topBooks, [['ישן', 1]]);
+});
+
+test('keeps at most maxEvents events', async () => {
+  const now = Date.UTC(2026, 11, 7, 10, 0, 0);
+  const many = Array.from({ length: 600 }, (_, i) => ({ id: 'e' + i, time: now - (600 - i) * 1000, endTime: now - (600 - i) * 1000, type: 'navigation', sessionId: 's', count: 1, data: { screen: 'x' + i } }));
+  const host = await bootBackground({ now, storage: { [EVENTS]: many, 'timeline.settings.v1': { maxEvents: 500 } } });
+  await host.emit('settings.changed', { key: 'theme', newValue: 'dark' });
+  await settle();
+  const events = storedEvents(host);
+  assert.equal(events.length, 500);
+  assert.equal(events[events.length - 1].type, 'setting');
+});
+
+test('takes a snapshot of open tabs at boot', async () => {
+  const host = await bootBackground({ reader: { openTabs: [{ id: 't1', bookId: 'b1', book: 'בראשית' }], currentBookId: 'b1', bookUid: 'u1', currentIndex: 3 } });
+  const snaps = host.storage.get(SNAPS);
+  assert.equal(snaps.length, 1);
+  assert.equal(snaps[0].tabs[0].bookId, 'b1');
+  assert.equal(snaps[0].active.index, 3);
+  assert.ok(host.storage.get(HEALTH).lastSnapshotAt);
+});
