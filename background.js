@@ -301,7 +301,12 @@ async function startPolling(){
   if(!toolBaselineReady&&saved&&Array.isArray(saved.open)){knownToolTabs=new Set(saved.open);toolBaselineReady=true}
   await detectToolTabs();
   await detectSearches();
-  pollTimer=setInterval(async()=>{await detectToolTabs();await detectSearches();await checkHealth()},TOOL_POLL_MS);
+  const tick=async()=>{
+    try{await detectToolTabs();await detectSearches();await checkHealth()}
+    catch(err){await reportRecordError('poll',err)}
+    finally{pollTimer=setTimeout(tick,TOOL_POLL_MS)}
+  };
+  pollTimer=setTimeout(tick,TOOL_POLL_MS);
 }
 function wire(){
   if(wired)return;wired=true;

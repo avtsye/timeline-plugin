@@ -122,3 +122,31 @@ test('persists the open tool tabs only when they change', async () => {
   assert.equal(writes(), afterBoot + 1);
   assert.deepEqual(host.storage.get('timeline.tool_state.v1').open, ['other-plugin|']);
 });
+
+test('polling never runs two rounds at the same time', async () => {
+  const host = await bootBackground();
+  let inFlight = 0, maxInFlight = 0;
+  const original = host.Otzaria.call;
+  host.Otzaria.call = async (method, params) => {
+    if (method !== 'reader.getCurrentState') return original(method, params);
+    inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    inFlight--;
+    return original(method, params);
+  };
+  await host.advance(30 * 1000);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(maxInFlight, 1);
+  assert.equal(host.pendingTimers(), 1);
+});
+
+test('a failed polling round is reported and polling continues', async () => {
+  const host = await bootBackground();
+  host.state.reader = { openTabs: 'not-a-list' };
+  await host.advance(5 * 1000);
+  assert.equal(host.storage.get(HEALTH).lastRecordErrorType, 'poll');
+  assert.deepEqual(host.timerErrors, []);
+  host.state.reader = { openTabs: [{ id: 't1', toolId: 'other-plugin' }] };
+  await host.advance(5 * 1000);
+  assert.deepEqual(host.storage.get('timeline.tool_state.v1').open, ['other-plugin|']);
+});
