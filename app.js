@@ -1252,8 +1252,7 @@ function sessionContextItems(s){
   ];
 }
 async function refreshTimelineData(){
-  const [ev,sn]=await Promise.all([get(EVENTS,[]),get(SNAPS,[])]);
-  if(Array.isArray(ev))events=ev;if(Array.isArray(sn))snaps=sn;
+  await loadHistory();
   rebuildEventIndex();render();
 }
 function scheduleLiveRefresh(){
@@ -1874,24 +1873,30 @@ function sync(){
   document.body.classList.toggle('compact',!!settings.compactMode);
   updateSavedFilterSelect();updateQuickButtons();applyTranslations();
 }
-async function load(){
-  events=await get(EVENTS,[]);
+// Reads the stored events and snapshots into memory. Used on load and refresh.
+async function loadHistory(){
+  let stored=await get(EVENTS,[]);
   const migrationDone=await get(Core.KEYS.legacyMigrationDone,false);
   if(!migrationDone){
-    if(!Array.isArray(events)||!events.length){const old=await get(LEGACY,[]);if(Array.isArray(old)&&old.length){events=old;await set(EVENTS,events)}}
+    if(!Array.isArray(stored)||!stored.length){const old=await get(LEGACY,[]);if(Array.isArray(old)&&old.length){stored=old;await set(EVENTS,stored)}}
     await set(Core.KEYS.legacyMigrationDone,true);
   }
+  const storedSnaps=await get(SNAPS,[]);
+  events=Array.isArray(stored)?stored:[];snaps=Array.isArray(storedSnaps)?storedSnaps:[];
+}
+async function load(){
+  await loadHistory();
   const values=await Promise.all([
-    get(SNAPS,[]),get(SETTINGS,{}),get(PINS,[]),get(COLLAPSED,[]),get(FAVORITES,[]),get(NAMES,{}),
+    get(SETTINGS,{}),get(PINS,[]),get(COLLAPSED,[]),get(FAVORITES,[]),get(NAMES,{}),
     get(SAVED_FILTERS,[]),get(MIGRATIONS,{}),get(NOTES,{}),get(HEALTH,{})
   ]);
-  snaps=values[0];settings=Object.assign(settings,values[1]);
+  settings=Object.assign(settings,values[0]);
   settings.maxEvents=Math.max(500,Math.min(50000,Number(settings.maxEvents)||5000));
   settings.timelinePaging=['more','pages'].includes(settings.timelinePaging)?settings.timelinePaging:'more';
   settings.timelinePageSize=Math.max(25,Math.min(2000,Number(settings.timelinePageSize)||300));
    settings.retentionDays=Number.isFinite(Number(settings.retentionDays))?Math.max(0,Number(settings.retentionDays)):180;
-  pinned=new Set(values[2]||[]);collapsed=new Set(values[3]||[]);favorites=new Set(values[4]||[]);names=values[5]||{};
-  savedFilters=Array.isArray(values[6])?values[6]:[];pluginMigrations=values[7]||{};sessionNotes=values[8]||{};health=values[9]||{};
+  pinned=new Set(values[1]||[]);collapsed=new Set(values[2]||[]);favorites=new Set(values[3]||[]);names=values[4]||{};
+  savedFilters=Array.isArray(values[5])?values[5]:[];pluginMigrations=values[6]||{};sessionNotes=values[7]||{};health=values[8]||{};
   await resolveLanguage();
   await registerLocalizedShortcuts();
   const[sr,pr]=await Promise.all([call('history.listSearches',{limit:20}),call('plugin.listInstalled')]);
