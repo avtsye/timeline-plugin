@@ -261,8 +261,14 @@ function record(type,p){
     await snapshot(type==='workspace');
     await rotateBackups(false);
     await applyRetention(false);
-  });
+  }).catch(err=>reportRecordError(type,err));
   return q;
+}
+async function reportRecordError(type,err){
+  try{
+    const message=String(err&&err.message||err).slice(0,500);
+    await set(HEALTH,{...(await get(HEALTH,{})),lastRecordErrorAt:Date.now(),lastRecordErrorType:type,lastRecordError:message});
+  }catch(_){}
 }
 
 

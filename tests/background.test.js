@@ -97,3 +97,16 @@ test('takes a snapshot of open tabs at boot', async () => {
   assert.equal(snaps[0].active.index, 3);
   assert.ok(host.storage.get(HEALTH).lastSnapshotAt);
 });
+
+test('keeps recording after a recording task fails', async () => {
+  const host = await bootBackground();
+  const broken = { get currentBook() { throw new Error('malformed payload'); } };
+  await host.emit('reader.current_book_changed', broken);
+  await settle();
+  const health = host.storage.get(HEALTH);
+  assert.equal(health.lastRecordError, 'malformed payload');
+  assert.equal(health.lastRecordErrorType, 'book');
+  await host.emit('reader.current_book_changed', { currentBook: 'בראשית', currentBookId: 'b1' });
+  await settle();
+  assert.equal(storedEvents(host).length, 1);
+});
