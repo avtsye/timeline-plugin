@@ -183,3 +183,32 @@ test('takes a new snapshot once fifteen minutes have passed', async () => {
   await settle();
   assert.equal(host.storage.get(SNAPS).length, 2);
 });
+
+test('recording an event does not touch backups or retention', async () => {
+  const host = await bootBackground();
+  host.calls.length = 0;
+  await host.advance(31 * MIN);
+  host.calls.length = 0;
+  await host.emit('reader.current_book_changed', { currentBook: 'א', currentBookId: 'a' });
+  await settle();
+  const touched = host.calls.filter(c => c.method.startsWith('fs.') || (c.method === 'storage.get' && c.params.key === 'timeline.last_backup.v1'));
+  assert.deepEqual(touched, []);
+});
+
+test('backups still run from the idle loop', async () => {
+  const host = await bootBackground();
+  const backups = () => [...host.files.keys()].filter(f => /^backups\/backup-\d+\.json$/.test(f)).length;
+  const first = backups();
+  await host.emit('reader.current_book_changed', { currentBook: 'א', currentBookId: 'a' });
+  await settle();
+  await host.advance(31 * MIN);
+  assert.equal(backups(), first + 1);
+});
+
+test('an idle background writes no backups', async () => {
+  const host = await bootBackground();
+  const backups = () => [...host.files.keys()].filter(f => /^backups\/backup-\d+\.json$/.test(f)).length;
+  const first = backups();
+  await host.advance(3 * 60 * MIN);
+  assert.equal(backups(), first);
+});

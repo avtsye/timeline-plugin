@@ -187,10 +187,10 @@ async function archiveExpired(expiredEvents,expiredSnaps=[]){
 }
 async function applyRetention(force=false){
   const now=Date.now(),health=await loadHealth();
-  if(!force&&now-Number(health.lastRetentionAt||0)<RETENTION_CHECK_GAP)return;
+  if(!force&&now-Number(health.lastRetentionAt||0)<RETENTION_CHECK_GAP)return false;
   const settings=Object.assign({retentionDays:180},await get(SETTINGS,{}));
   const days=Number(settings.retentionDays||0);
-  if(days<=0){await updateHealth({lastRetentionAt:now});return}
+  if(days<=0){await updateHealth({lastRetentionAt:now});return true}
   const cutoff=now-days*86400000;
   const [rawEvents,rawSnaps]=await Promise.all([get(EVENTS,[]),get(SNAPS,[])]);
   const allEvents=Array.isArray(rawEvents)?rawEvents:[],allSnaps=Array.isArray(rawSnaps)?rawSnaps:[];
@@ -204,6 +204,7 @@ async function applyRetention(force=false){
     ]);
   }
   await updateHealth({lastRetentionAt:now,lastRetentionRemovedEvents:expiredEvents.length,lastRetentionRemovedSnapshots:expiredSnaps.length,retentionDays:days});
+  return true;
 }
 async function writeSummaryArchive(events,snaps,settings){
   if(settings.summaryArchiveEnabled===false)return;
@@ -215,13 +216,13 @@ async function writeSummaryArchive(events,snaps,settings){
 
 async function rotateBackups(force=false){
   const now=Date.now(),last=await get(LAST_BACKUP,0);
-  if(!force&&now-Number(last||0)<BACKUP_GAP)return;
+  if(!force&&now-Number(last||0)<BACKUP_GAP)return false;
   const[events,snaps,settings]=await Promise.all([get(EVENTS,[]),get(SNAPS,[]),get(SETTINGS,{})]);
   const payload=JSON.stringify({schemaVersion:1,createdAt:new Date(now).toISOString(),events,snaps,settings});
   const name='backups/backup-'+now+'.json';
   const wr=await call('fs.writeFile',{path:name,content:payload});
   await writeSummaryArchive(events,snaps,settings);
-  if(!wr.success)return;
+  if(!wr.success)return false;
   const list=await call('fs.listDir',{path:'backups'});
   if(list.success&&list.data&&Array.isArray(list.data.entries)){
     const files=list.data.entries.filter(x=>x.type==='file'&&/^backup-\d+\.json$/.test(x.name)).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
@@ -229,6 +230,7 @@ async function rotateBackups(force=false){
   }
   await set(LAST_BACKUP,now);
   await updateHealth({lastBackupAt:now});
+  return true;
 }
 
 async function checkHealth(force=false){
@@ -252,8 +254,14 @@ async function checkHealth(force=false){
   }
 }
 
+// Every task that reads and rewrites stored history runs through this queue,
+// so two of them never interleave inside the background page.
+function enqueue(label,task){
+  q=q.then(task).catch(err=>reportRecordError(label,err));
+  return q;
+}
 function record(type,p){
-  q=q.then(async()=>{
+  return enqueue(type,async()=>{
     const settings=Object.assign({
       paused:false,maxEvents:5000,trackBooks:true,trackRefs:true,trackPlugins:true,trackTools:true,trackWorkspaces:true,trackNavigation:true,
       trackFind:true,trackSearches:true,trackSettingsChanges:true,pauseUntil:0,pauseUntilRestart:false
@@ -276,11 +284,23 @@ function record(type,p){
     const max=Math.max(500,Math.min(50000,Number(settings.maxEvents)||5000));if(list.length>max)list.splice(0,list.length-max);
     await set(EVENTS,list);
     await updateHealth({lastEventAt:now,lastEventType:type});
+    backupPending=retentionPending=true;
     await snapshot(type==='workspace');
-    await rotateBackups(false);
-    await applyRetention(false);
-  }).catch(err=>reportRecordError(type,err));
-  return q;
+  });
+}
+// Backups and retention only have work to do after something was recorded,
+// as before, when they ran from record(): an idle Otzaria writes nothing.
+let backupPending=false,retentionPending=false;
+function runMaintenance(){
+  if(!backupPending&&!retentionPending)return q;
+  return enqueue('maintenance',async()=>{
+    if(backupPending&&await rotateBackups(false))backupPending=false;
+    if(retentionPending&&await applyRetention(false))retentionPending=false;
+  });
+}
+function takeSnapshot(force){
+  let snap=null;
+  return enqueue('snapshot',async()=>{snap=await snapshot(force)}).then(()=>snap);
 }
 async function reportRecordError(type,err){
   try{
@@ -319,7 +339,7 @@ async function startPolling(){
   await detectToolTabs();
   await detectSearches();
   const tick=async()=>{
-    try{await detectToolTabs();await detectSearches();await checkHealth();await flushHealth()}
+    try{await detectToolTabs();await detectSearches();await runMaintenance();await checkHealth();await flushHealth()}
     catch(err){await reportRecordError('poll',err)}
     finally{pollTimer=setTimeout(tick,TOOL_POLL_MS)}
   };
@@ -339,14 +359,14 @@ function wire(){
   });
   Otzaria.on('reader.current_book_changed',p=>{record('book',p);detectToolTabs()});
   Otzaria.on('reader.current_ref_changed',p=>record('ref',p));
-  Otzaria.on('workspace.changed',p=>{record('workspace',p);detectToolTabs();snapshot(true)});
+  Otzaria.on('workspace.changed',p=>{record('workspace',p);detectToolTabs();takeSnapshot(true)});
   // Workspace changes can affect the active book even without a book-change notification.
-  Otzaria.on('plugin.resumed',()=>{detectToolTabs();snapshot(false)});
+  Otzaria.on('plugin.resumed',()=>{detectToolTabs();takeSnapshot(false)});
   Otzaria.on('settings.changed',p=>record('setting',p));
   Otzaria.on('app.command',async p=>{
     if(!p)return;
     if(p.command==='openTimeline')await call('plugin.openSelf',{param:{view:'timeline'}});
-    if(p.command==='saveTimelineSnapshot'){const s=await snapshot(true);if(s)await notify(await bgText('snapshotSaved'),'success')}
+    if(p.command==='saveTimelineSnapshot'){const s=await takeSnapshot(true);if(s)await notify(await bgText('snapshotSaved'),'success')}
   });
 }
 Otzaria.on('plugin.boot',async()=>{
@@ -357,9 +377,7 @@ Otzaria.on('plugin.boot',async()=>{
   }
   wire();
   await registerLocalizedShortcuts();
-  await snapshot(false);
-  await rotateBackups(false);
-  await applyRetention(true);
+  await enqueue('boot',async()=>{await snapshot(false);await rotateBackups(false);await applyRetention(true)});
   await checkHealth(true);
   await flushHealth();
   await startPolling();
