@@ -79,12 +79,36 @@ async function detectToolTabs(){
   if(changed){await set(TOOL_STATE,{open:[...current],updatedAt:Date.now()});toolStatePersisted=true}
 }
 
+// Storage of recorded events and snapshots. Everything that reads or writes
+// them in the background page goes through these two objects.
+const eventStore={
+  async readAll(){const raw=await get(EVENTS,[]);return Array.isArray(raw)?raw:[]},
+  // Adds an event, or extends the previous one when merge(prev) says so.
+  async record(event,merge,maxEvents){
+    const list=await eventStore.readAll(),prev=list[list.length-1];
+    const merged=merge(prev);
+    if(!merged)list.push(event(prev));
+    if(list.length>maxEvents)list.splice(0,list.length-maxEvents);
+    await set(EVENTS,list);
+  },
+  // Removes the events older than cutoff, after archive(expired) has run.
+  async expireBefore(cutoff,archive){
+    const all=await eventStore.readAll(),expired=all.filter(e=>Number(e.time||0)<cutoff);
+    await archive(expired);
+    if(expired.length)await set(EVENTS,all.filter(e=>Number(e.time||0)>=cutoff));
+    return expired.length;
+  }
+};
+const snapStore={
+  async read(){const raw=await get(SNAPS,[]);return Array.isArray(raw)?raw:[]},
+  write:list=>set(SNAPS,list)
+};
 // Time of the newest stored snapshot, so that recording an event does not
 // have to read the whole snapshot list to decide whether a new one is due.
 let lastSnapshotTime=null;
 const newestSnapshotTime=list=>Array.isArray(list)&&list.length?Number(list[list.length-1].time||0):0;
 async function knownLastSnapshotTime(){
-  if(lastSnapshotTime===null)lastSnapshotTime=newestSnapshotTime(await get(SNAPS,[]));
+  if(lastSnapshotTime===null)lastSnapshotTime=newestSnapshotTime(await snapStore.read());
   return lastSnapshotTime;
 }
 async function snapshot(force=false){
@@ -97,8 +121,8 @@ async function snapshot(force=false){
   }
   const tabs=Core.snapshotTabs(rs.data);
   const snap={id:'snap-'+now.toString(36),time:now,workspace:ws.success?ws.data:null,active:{bookUid:rs.data.bookUid,bookId:rs.data.currentBookId,index:rs.data.currentIndex},tabs};
-  const raw=await get(SNAPS,[]),list=Array.isArray(raw)?raw:[];
-  list.push(snap);if(list.length>Core.MAX_SNAPSHOTS)list.splice(0,list.length-Core.MAX_SNAPSHOTS);await set(SNAPS,list);
+  const list=await snapStore.read();
+  list.push(snap);if(list.length>Core.MAX_SNAPSHOTS)list.splice(0,list.length-Core.MAX_SNAPSHOTS);await snapStore.write(list);
   lastSnapshotTime=now;
   await updateHealth({lastSnapshotAt:now,lastSnapshotError:null});
   return snap;
@@ -131,18 +155,11 @@ async function applyRetention(force=false){
   const days=Number(settings.retentionDays||0);
   if(days<=0){await updateHealth({lastRetentionAt:now});return true}
   const cutoff=now-days*86400000;
-  const [rawEvents,rawSnaps]=await Promise.all([get(EVENTS,[]),get(SNAPS,[])]);
-  const allEvents=Array.isArray(rawEvents)?rawEvents:[],allSnaps=Array.isArray(rawSnaps)?rawSnaps:[];
-  const expiredEvents=allEvents.filter(e=>Number(e.time||0)<cutoff);
+  const allSnaps=await snapStore.read();
   const expiredSnaps=allSnaps.filter(s=>Number(s.time||0)<cutoff);
-  if(expiredEvents.length||expiredSnaps.length){
-    await archiveExpired(expiredEvents,expiredSnaps);
-    await Promise.all([
-      set(EVENTS,allEvents.filter(e=>Number(e.time||0)>=cutoff)),
-      set(SNAPS,allSnaps.filter(s=>Number(s.time||0)>=cutoff))
-    ]);
-  }
-  await updateHealth({lastRetentionAt:now,lastRetentionRemovedEvents:expiredEvents.length,lastRetentionRemovedSnapshots:expiredSnaps.length,retentionDays:days});
+  const removedEvents=await eventStore.expireBefore(cutoff,expired=>archiveExpired(expired,expiredSnaps));
+  if(expiredSnaps.length)await snapStore.write(allSnaps.filter(s=>Number(s.time||0)>=cutoff));
+  await updateHealth({lastRetentionAt:now,lastRetentionRemovedEvents:removedEvents,lastRetentionRemovedSnapshots:expiredSnaps.length,retentionDays:days});
   return true;
 }
 async function writeSummaryArchive(events,snaps,settings){
@@ -156,7 +173,7 @@ async function writeSummaryArchive(events,snaps,settings){
 async function rotateBackups(force=false){
   const now=Date.now(),last=await get(LAST_BACKUP,0);
   if(!force&&now-Number(last||0)<BACKUP_GAP)return false;
-  const[events,snaps,settings]=await Promise.all([get(EVENTS,[]),get(SNAPS,[]),get(SETTINGS,{})]);
+  const[events,snaps,settings]=await Promise.all([eventStore.readAll(),snapStore.read(),get(SETTINGS,{})]);
   const payload=JSON.stringify({schemaVersion:1,createdAt:new Date(now).toISOString(),events,snaps,settings});
   const name='backups/backup-'+now+'.json';
   const wr=await call('fs.writeFile',{path:name,content:payload});
@@ -176,7 +193,7 @@ async function checkHealth(force=false){
   const now=Date.now();
   if(!force&&now-lastHealthTick<60000)return;
   lastHealthTick=now;
-  const[perms,snaps,health]=await Promise.all([call('app.getGrantedPermissions'),get(SNAPS,[]),loadHealth()]);
+  const[perms,snaps,health]=await Promise.all([call('app.getGrantedPermissions'),snapStore.read(),loadHealth()]);
   const ps=perms.success&&perms.data&&Array.isArray(perms.data.permissions)?perms.data.permissions:[];
   const missing=['app.run_on_startup','app.background_keep_alive'].filter(x=>!ps.includes(x));
   const lastSnap=newestSnapshotTime(snaps);
@@ -211,17 +228,16 @@ function record(type,p){
     if(enabled[type]===false)return;
     if((type==='plugin'||type==='tool')&&p&&p.toolId==='timeline-plugin')return;
     if((type==='navigation'||type==='find')&&p&&Object.values(p).some(v=>typeof v==='string'&&/timeline-plugin|(?:^|\W)ציר זמן(?:$|\W)/i.test(v)))return;
-    const d=clean(p),raw=await get(EVENTS,[]),list=Array.isArray(raw)?raw:[];
-    const prev=list[list.length-1];
-    const same=prev&&prev.type===type&&bookKey(prev.data||{})===bookKey(d)&&now-(prev.endTime||prev.time)<MERGE_GAP;
-    if(same&&new Date(prev.time).toDateString()===new Date(now).toDateString()&&['book','ref','navigation'].includes(type)){
-      prev.endTime=now;prev.count=(prev.count||1)+1;prev.data=Object.assign({},prev.data,d);delete prev.label;
-    }else{
+    const d=clean(p);
+    await eventStore.record(prev=>{
       const sid=prev&&now-(prev.endTime||prev.time)<SESSION_GAP?prev.sessionId:'s-'+now.toString(36);
-      list.push({id:'e-'+now.toString(36)+'-'+Math.random().toString(36).slice(2,6),time:now,endTime:now,type,sessionId:sid,count:1,data:d});
-    }
-    const max=Math.max(500,Math.min(50000,Number(settings.maxEvents)||5000));if(list.length>max)list.splice(0,list.length-max);
-    await set(EVENTS,list);
+      return{id:'e-'+now.toString(36)+'-'+Math.random().toString(36).slice(2,6),time:now,endTime:now,type,sessionId:sid,count:1,data:d};
+    },prev=>{
+      const same=prev&&prev.type===type&&bookKey(prev.data||{})===bookKey(d)&&now-(prev.endTime||prev.time)<MERGE_GAP;
+      if(!same||new Date(prev.time).toDateString()!==new Date(now).toDateString()||!['book','ref','navigation'].includes(type))return false;
+      prev.endTime=now;prev.count=(prev.count||1)+1;prev.data=Object.assign({},prev.data,d);delete prev.label;
+      return true;
+    },Core.clampMaxEvents(settings.maxEvents));
     await updateHealth({lastEventAt:now,lastEventType:type});
     backupPending=retentionPending=true;
     await snapshot(type==='workspace');
