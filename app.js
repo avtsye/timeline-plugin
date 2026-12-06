@@ -2150,5 +2150,13 @@ Otzaria.on('workspace.changed',scheduleLiveRefresh);
 Otzaria.on('reader.current_book_changed',scheduleLiveRefresh);
 Otzaria.on('reader.current_ref_changed',scheduleLiveRefresh);
 Otzaria.on('navigation.changed',scheduleLiveRefresh);
-Otzaria.on('plugin.resumed',async()=>{await refreshThemeFromHost();await load()});
+// Resuming only refreshes the data. A full load() would rebuild the filters,
+// reset the settings form and send the user back to the timeline screen.
+Otzaria.on('plugin.resumed',async()=>{
+  clearTimeout(liveRefreshTimer);
+  await refreshThemeFromHost();
+  const sr=await call('history.listSearches',{limit:20});
+  if(sr.success&&Array.isArray(sr.data))searches=sr.data;
+  await refreshTimelineData();
+});
 })();
