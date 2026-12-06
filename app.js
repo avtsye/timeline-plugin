@@ -1234,7 +1234,7 @@ function localizedEventLabel(ev){
     case 'workspace':return tr('workspace')+(d.workspaceName?' · '+d.workspaceName:'');
     case 'setting':return tr('settings_activity')+(d.key?' · '+d.key:'');
     case 'search':return tr('search_activity')+(d.query?' · '+d.query:'');
-    case 'tool':return tr('built_in_tool')+(d.toolId?' · '+String(d.toolId).replace(/^builtin\\./,''):'');
+    case 'tool':return tr('built_in_tool')+(d.toolId?' · '+String(d.toolId).replace(/^builtin\./,''):'');
     case 'plugin':return pluginName(d.toolId);
     default:return ev.label||d.title||ev.type;
   }
