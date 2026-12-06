@@ -61,17 +61,6 @@ const tabList=state=>Array.isArray(state&&state.openTabs)?state.openTabs.filter(
 const bookKey=d=>d.bookUid||d.currentBookId||d.bookId||d.currentBook||d.book||d.toolId||'';
 
 function toolKind(id){return id&&id.startsWith('builtin.')?'tool':'plugin'}
-function toolLabel(id){if(!id)return'כלי';return id.startsWith('builtin.')?'כלי: '+id.slice(8):'תוסף: '+id}
-function label(type,d){
-  if(type==='book'||type==='ref')return d.currentBook||d.book||d.currentBookId||d.bookId||'ספר';
-  if(type==='workspace')return'שולחן עבודה';
-  if(type==='navigation')return'מעבר '+(d.screen||'');
-  if(type==='find')return'מסך האיתור';
-  if(type==='search')return'חיפוש'+(d.query?': '+d.query:'');
-  if(type==='setting')return'שינוי הגדרה'+(d.key?': '+d.key:'');
-  if(type==='plugin'||type==='tool')return toolLabel(d.toolId);
-  return'פעילות';
-}
 async function notify(message,type='info'){const s=await get(SETTINGS,{});if(s.inAppNotifications===false)return;await call('notifications.showInApp',{message,type})}
 async function currentState(){const rs=await call('reader.getCurrentState');return rs.success&&rs.data?rs.data:null}
 
@@ -277,10 +266,10 @@ function record(type,p){
     const prev=list[list.length-1];
     const same=prev&&prev.type===type&&bookKey(prev.data||{})===bookKey(d)&&now-(prev.endTime||prev.time)<MERGE_GAP;
     if(same&&new Date(prev.time).toDateString()===new Date(now).toDateString()&&['book','ref','navigation'].includes(type)){
-      prev.endTime=now;prev.count=(prev.count||1)+1;prev.data=Object.assign({},prev.data,d);prev.label=label(type,prev.data);
+      prev.endTime=now;prev.count=(prev.count||1)+1;prev.data=Object.assign({},prev.data,d);delete prev.label;
     }else{
       const sid=prev&&now-(prev.endTime||prev.time)<SESSION_GAP?prev.sessionId:'s-'+now.toString(36);
-      list.push({id:'e-'+now.toString(36)+'-'+Math.random().toString(36).slice(2,6),time:now,endTime:now,type,label:label(type,d),sessionId:sid,count:1,data:d});
+      list.push({id:'e-'+now.toString(36)+'-'+Math.random().toString(36).slice(2,6),time:now,endTime:now,type,sessionId:sid,count:1,data:d});
     }
     const max=Math.max(500,Math.min(50000,Number(settings.maxEvents)||5000));if(list.length>max)list.splice(0,list.length-max);
     await set(EVENTS,list);

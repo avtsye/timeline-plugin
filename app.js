@@ -382,7 +382,7 @@ function parseQuery(raw){
 function eventSearchText(e){
   const d=e.data||{};
   return [
-    e.label,e.type,e.sessionId,d.currentBook,d.book,d.currentBookId,d.bookId,d.currentRef,d.ref,d.screen,
+    localizedEventLabel(e),e.label,e.type,e.sessionId,d.currentBook,d.book,d.currentBookId,d.bookId,d.currentRef,d.ref,d.screen,
     d.toolId,d.workspaceId,d.query,d.key,d.newValue,pluginName(d.toolId||''),names[e.sessionId],sessionNotes[e.sessionId]
   ].filter(Boolean).join(' ').toLowerCase();
 }
@@ -1236,6 +1236,7 @@ function localizedEventLabel(ev){
     case 'search':return tr('search_activity')+(d.query?' · '+d.query:'');
     case 'tool':return tr('built_in_tool')+(d.toolId?' · '+String(d.toolId).replace(/^builtin\./,''):'');
     case 'plugin':return pluginName(d.toolId);
+    case 'book':case 'ref':return d.currentBook||d.book||d.currentBookId||d.bookId||ev.label||tr('book');
     default:return ev.label||d.title||ev.type;
   }
 }

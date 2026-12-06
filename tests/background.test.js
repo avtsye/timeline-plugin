@@ -224,3 +224,12 @@ test('tolerates a malformed list of open tabs', async () => {
   await host.advance(5 * 1000);
   assert.equal((host.storage.get(HEALTH) || {}).lastRecordError, undefined);
 });
+
+test('stores structured data without a display label', async () => {
+  const host = await bootBackground();
+  await host.emit('settings.changed', { key: 'isDarkMode', newValue: true });
+  await settle();
+  const [event] = storedEvents(host);
+  assert.equal(event.label, undefined);
+  assert.deepEqual(event.data, { key: 'isDarkMode', newValue: true });
+});
