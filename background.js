@@ -90,9 +90,17 @@ async function detectToolTabs(){
   if(changed){await set(TOOL_STATE,{open:[...current],updatedAt:Date.now()});toolStatePersisted=true}
 }
 
+// Time of the newest stored snapshot, so that recording an event does not
+// have to read the whole snapshot list to decide whether a new one is due.
+let lastSnapshotTime=null;
+const newestSnapshotTime=list=>Array.isArray(list)&&list.length?Number(list[list.length-1].time||0):0;
+async function knownLastSnapshotTime(){
+  if(lastSnapshotTime===null)lastSnapshotTime=newestSnapshotTime(await get(SNAPS,[]));
+  return lastSnapshotTime;
+}
 async function snapshot(force=false){
-  const now=Date.now(),raw=await get(SNAPS,[]),list=Array.isArray(raw)?raw:[];
-  if(!force&&list.length&&now-(list[list.length-1].time||0)<SNAP_GAP)return null;
+  const now=Date.now();
+  if(!force&&now-await knownLastSnapshotTime()<SNAP_GAP)return null;
   const[rs,ws]=await Promise.all([call('reader.getCurrentState'),call('workspace.getActive')]);
   if(!rs.success||!rs.data){
     await updateHealth({lastSnapshotErrorAt:now,lastSnapshotError:'reader.getCurrentState unavailable'});
@@ -100,7 +108,9 @@ async function snapshot(force=false){
   }
   const tabs=(rs.data.openTabs||[]).map(t=>({id:t.id,toolId:t.toolId,isSelf:t.isSelf,type:t.type,source:t.source,bookId:t.bookId,bookUid:t.bookUid,book:t.book,index:t.index,currentRef:t.currentRef}));
   const snap={id:'snap-'+now.toString(36),time:now,workspace:ws.success?ws.data:null,active:{bookUid:rs.data.bookUid,bookId:rs.data.currentBookId,index:rs.data.currentIndex},tabs};
+  const raw=await get(SNAPS,[]),list=Array.isArray(raw)?raw:[];
   list.push(snap);if(list.length>300)list.splice(0,list.length-300);await set(SNAPS,list);
+  lastSnapshotTime=now;
   await updateHealth({lastSnapshotAt:now,lastSnapshotError:null});
   return snap;
 }
@@ -228,7 +238,9 @@ async function checkHealth(force=false){
   const[perms,snaps,health]=await Promise.all([call('app.getGrantedPermissions'),get(SNAPS,[]),loadHealth()]);
   const ps=perms.success&&perms.data&&Array.isArray(perms.data.permissions)?perms.data.permissions:[];
   const missing=['app.run_on_startup','app.background_keep_alive'].filter(x=>!ps.includes(x));
-  const lastSnap=Array.isArray(snaps)&&snaps.length?Number(snaps[snaps.length-1].time||0):0;
+  const lastSnap=newestSnapshotTime(snaps);
+  // The timeline page can add snapshots too; pick those up here, once a minute.
+  if(Array.isArray(snaps))lastSnapshotTime=lastSnap;
   const lastWarn=Number(health.lastWarningAt||0);
   await updateHealth({lastHealthCheckAt:now,missingPermissions:missing,lastSnapshotAt:lastSnap||health.lastSnapshotAt||0});
   if(missing.length&&now-lastWarn>6*60*60*1000){

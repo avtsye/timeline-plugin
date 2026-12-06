@@ -164,3 +164,22 @@ test('writes the health record in batches, not once per event', async () => {
   assert.equal(healthWrites(), before + 1);
   assert.equal(host.storage.get(HEALTH).lastEventType, 'book');
 });
+
+test('recording an event does not read the snapshot list', async () => {
+  const host = await bootBackground();
+  const snapReads = () => host.calls.filter(c => c.method === 'storage.get' && c.params.key === SNAPS).length;
+  const before = snapReads();
+  for (let i = 0; i < 5; i++) {
+    await host.emit('reader.current_ref_changed', { currentBookId: 'b1', currentRef: 'פרק ' + i });
+    await settle();
+  }
+  assert.equal(snapReads(), before);
+});
+
+test('takes a new snapshot once fifteen minutes have passed', async () => {
+  const host = await bootBackground();
+  await host.advance(16 * MIN);
+  await host.emit('reader.current_book_changed', { currentBook: 'א', currentBookId: 'a' });
+  await settle();
+  assert.equal(host.storage.get(SNAPS).length, 2);
+});
