@@ -26,6 +26,10 @@ let eventIndex={byBook:new Map(),byPlugin:new Map(),byDay:new Map(),bySession:ne
 const call=async(m,p={})=>{try{return await Otzaria.call(m,p)}catch(_){return{success:false,data:null,error:_}}};
 const get=async(k,f)=>{const r=await call('storage.get',{key:k});return r&&r.success&&r.data!=null?r.data:f};
 const set=(k,v)=>call('storage.set',{key:k,value:v});
+// Math.max(...list) passes every element as an argument and throws a
+// RangeError on large lists, so long sessions and exports use a loop.
+function maxOf(values,fallback=0){let out=-Infinity;for(const v of values)if(v>out)out=v;return out===-Infinity?fallback:out}
+function minOf(values,fallback=0){let out=Infinity;for(const v of values)if(v<out)out=v;return out===Infinity?fallback:out}
 const I18N={
 he:{
 settings:'הגדרות',settings_advanced:'מתקדם',data_storage:'שמירת נתונים',backup_archive:'גיבוי וארכיון',clear_all_hint:'מחיקת כל היסטוריית ציר הזמן מהמכשיר.',close:'סגור',save:'שמור',language:'שפה',language_auto:'אוטומטי לפי אוצריא',language_appearance:'שפה ומראה',date_calendar:'תצוגת תאריכים',date_calendar_auto:'אוטומטי לפי השפה',date_calendar_hebrew:'עברי',date_calendar_gregorian:'לועזי',
@@ -437,7 +441,7 @@ function sessions(list){
   for(const e of list){if(!m.has(e.sessionId))m.set(e.sessionId,[]);m.get(e.sessionId).push(e)}
   const ss=[...m.entries()].map(([id,a])=>{
     a.sort((x,y)=>x.time-y.time);
-    return{id,events:a,start:a[0].time,end:Math.max(...a.map(x=>x.endTime||x.time))}
+    return{id,events:a,start:a[0].time,end:maxOf(a.map(x=>x.endTime||x.time))}
   });
   const sort=$('sort').value;
   ss.sort((a,b)=>{
@@ -889,8 +893,8 @@ function entityStats(list){
     sessions:new Set(list.map(e=>e.sessionId).filter(Boolean)).size,
     days:new Set(list.map(e=>dk(e.time))).size,
     minutes:estimateListMinutes(list),
-    first:Math.min(...times),
-    last:Math.max(...times)
+    first:minOf(times),
+    last:maxOf(times)
   };
 }
 function appendStatsRows(body,stats){
@@ -906,7 +910,7 @@ function appendStatsRows(body,stats){
 function sessionGroupsForEvents(list){
   const m=new Map();
   for(const e of list){const k=e.sessionId||'unknown';if(!m.has(k))m.set(k,[]);m.get(k).push(e)}
-  return[...m.entries()].map(([id,arr])=>{arr.sort((a,b)=>a.time-b.time);return{id,events:arr,start:arr[0].time,end:Math.max(...arr.map(e=>e.endTime||e.time))}}).sort((a,b)=>b.start-a.start);
+  return[...m.entries()].map(([id,arr])=>{arr.sort((a,b)=>a.time-b.time);return{id,events:arr,start:arr[0].time,end:maxOf(arr.map(e=>e.endTime||e.time))}}).sort((a,b)=>b.start-a.start);
 }
 function appendBatchedRows(target,items,rowFactory,batchSize=100){
   let shown=0,more=null;
@@ -1610,7 +1614,7 @@ function showExportDialog(){
     const actions=document.createElement('div');actions.className='actions';
     const all=document.createElement('button');all.className='actionRecommended';all.textContent=tr('all');all.onclick=()=>exportPayload({schemaVersion:1,plugin:'timeline-plugin',scope:'all',exportedAt:new Date().toISOString(),events,snaps,settings,pins:[...pinned],collapsed:[...collapsed],favorites:[...favorites],names,sessionNotes,savedFilters,pluginMigrations},'otzaria-timeline-'+dk(Date.now()));
     const filteredNow=filtered();
-    const filteredBtn=document.createElement('button');filteredBtn.className='actionGhost';filteredBtn.textContent=tr('filtered_view');filteredBtn.disabled=!filteredNow.length;filteredBtn.onclick=()=>{const ev=filtered(),times=ev.map(e=>e.time),min=times.length?Math.min(...times):0,max=times.length?Math.max(...times):0;exportPayload({schemaVersion:1,plugin:'timeline-plugin',scope:'filtered',exportedAt:new Date().toISOString(),events:ev,snaps:snaps.filter(s=>s.time>=min-20*60000&&s.time<=max+20*60000)},'otzaria-timeline-filtered-'+dk(Date.now()))};
+    const filteredBtn=document.createElement('button');filteredBtn.className='actionGhost';filteredBtn.textContent=tr('filtered_view');filteredBtn.disabled=!filteredNow.length;filteredBtn.onclick=()=>{const ev=filtered(),times=ev.map(e=>e.time),min=minOf(times),max=maxOf(times);exportPayload({schemaVersion:1,plugin:'timeline-plugin',scope:'filtered',exportedAt:new Date().toISOString(),events:ev,snaps:snaps.filter(s=>s.time>=min-20*60000&&s.time<=max+20*60000)},'otzaria-timeline-filtered-'+dk(Date.now()))};
     const todayKey=dk(Date.now()),todayEvents=events.filter(e=>dk(e.time)===todayKey);
     const day=document.createElement('button');day.className='actionGhost';day.textContent=tr('today');day.disabled=!todayEvents.length;day.onclick=()=>{exportPayload({schemaVersion:1,plugin:'timeline-plugin',scope:'day',date:todayKey,events:todayEvents,snaps:snaps.filter(s=>dk(s.time)===todayKey)},'otzaria-timeline-'+todayKey)};
     actions.appendChild(all);actions.appendChild(filteredBtn);actions.appendChild(day);body.appendChild(actions);
