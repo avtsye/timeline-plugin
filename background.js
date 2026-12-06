@@ -19,6 +19,12 @@ let q=Promise.resolve(),wired=false,pollTimer=null,knownToolTabs=new Set(),toolB
 const call=async(m,p={})=>{try{return await Otzaria.call(m,p)}catch(_){return{success:false,data:null}}};
 const get=async(k,f)=>{const r=await call('storage.get',{key:k});return r&&r.success&&r.data!=null?r.data:f};
 const set=(k,v)=>call('storage.set',{key:k,value:v});
+// The health record is kept in memory and written in batches: it changes on
+// every recorded event, but only the diagnostics screen reads it.
+let healthCache=null,healthDirty=false;
+async function loadHealth(){if(!healthCache)healthCache=Object.assign({},await get(HEALTH,{}));return healthCache}
+async function updateHealth(patch,flushNow=false){await loadHealth();Object.assign(healthCache,patch);healthDirty=true;if(flushNow)await flushHealth()}
+async function flushHealth(){if(!healthDirty||!healthCache)return;healthDirty=false;await set(HEALTH,{...healthCache})}
 async function bgLanguage(){
   const s=await get(SETTINGS,{});
   if(s.language&&s.language!=='auto')return s.language==='en'?'en':'he';
@@ -89,13 +95,13 @@ async function snapshot(force=false){
   if(!force&&list.length&&now-(list[list.length-1].time||0)<SNAP_GAP)return null;
   const[rs,ws]=await Promise.all([call('reader.getCurrentState'),call('workspace.getActive')]);
   if(!rs.success||!rs.data){
-    await set(HEALTH,{...(await get(HEALTH,{})),lastSnapshotErrorAt:now,lastSnapshotError:'reader.getCurrentState unavailable'});
+    await updateHealth({lastSnapshotErrorAt:now,lastSnapshotError:'reader.getCurrentState unavailable'});
     return null;
   }
   const tabs=(rs.data.openTabs||[]).map(t=>({id:t.id,toolId:t.toolId,isSelf:t.isSelf,type:t.type,source:t.source,bookId:t.bookId,bookUid:t.bookUid,book:t.book,index:t.index,currentRef:t.currentRef}));
   const snap={id:'snap-'+now.toString(36),time:now,workspace:ws.success?ws.data:null,active:{bookUid:rs.data.bookUid,bookId:rs.data.currentBookId,index:rs.data.currentIndex},tabs};
   list.push(snap);if(list.length>300)list.splice(0,list.length-300);await set(SNAPS,list);
-  await set(HEALTH,{...(await get(HEALTH,{})),lastSnapshotAt:now,lastSnapshotError:null});
+  await updateHealth({lastSnapshotAt:now,lastSnapshotError:null});
   return snap;
 }
 
@@ -170,11 +176,11 @@ async function archiveExpired(expiredEvents,expiredSnaps=[]){
   await call('fs.writeFile',{path:'backups/archive-summary.json',content:JSON.stringify(merged)});
 }
 async function applyRetention(force=false){
-  const now=Date.now(),health=await get(HEALTH,{});
+  const now=Date.now(),health=await loadHealth();
   if(!force&&now-Number(health.lastRetentionAt||0)<RETENTION_CHECK_GAP)return;
   const settings=Object.assign({retentionDays:180},await get(SETTINGS,{}));
   const days=Number(settings.retentionDays||0);
-  if(days<=0){await set(HEALTH,{...health,lastRetentionAt:now});return}
+  if(days<=0){await updateHealth({lastRetentionAt:now});return}
   const cutoff=now-days*86400000;
   const [rawEvents,rawSnaps]=await Promise.all([get(EVENTS,[]),get(SNAPS,[])]);
   const allEvents=Array.isArray(rawEvents)?rawEvents:[],allSnaps=Array.isArray(rawSnaps)?rawSnaps:[];
@@ -187,7 +193,7 @@ async function applyRetention(force=false){
       set(SNAPS,allSnaps.filter(s=>Number(s.time||0)>=cutoff))
     ]);
   }
-  await set(HEALTH,{...(await get(HEALTH,{})),lastRetentionAt:now,lastRetentionRemovedEvents:expiredEvents.length,lastRetentionRemovedSnapshots:expiredSnaps.length,retentionDays:days});
+  await updateHealth({lastRetentionAt:now,lastRetentionRemovedEvents:expiredEvents.length,lastRetentionRemovedSnapshots:expiredSnaps.length,retentionDays:days});
 }
 async function writeSummaryArchive(events,snaps,settings){
   if(settings.summaryArchiveEnabled===false)return;
@@ -212,26 +218,25 @@ async function rotateBackups(force=false){
     while(files.length>5){const x=files.shift();await call('fs.deleteEntry',{path:x.path})}
   }
   await set(LAST_BACKUP,now);
-  await set(HEALTH,{...(await get(HEALTH,{})),lastBackupAt:now});
+  await updateHealth({lastBackupAt:now});
 }
 
 async function checkHealth(force=false){
   const now=Date.now();
   if(!force&&now-lastHealthTick<60000)return;
   lastHealthTick=now;
-  const[perms,snaps,health]=await Promise.all([call('app.getGrantedPermissions'),get(SNAPS,[]),get(HEALTH,{})]);
+  const[perms,snaps,health]=await Promise.all([call('app.getGrantedPermissions'),get(SNAPS,[]),loadHealth()]);
   const ps=perms.success&&perms.data&&Array.isArray(perms.data.permissions)?perms.data.permissions:[];
   const missing=['app.run_on_startup','app.background_keep_alive'].filter(x=>!ps.includes(x));
   const lastSnap=Array.isArray(snaps)&&snaps.length?Number(snaps[snaps.length-1].time||0):0;
-  const h={...health,lastHealthCheckAt:now,missingPermissions:missing,lastSnapshotAt:lastSnap||health.lastSnapshotAt||0};
-  await set(HEALTH,h);
   const lastWarn=Number(health.lastWarningAt||0);
+  await updateHealth({lastHealthCheckAt:now,missingPermissions:missing,lastSnapshotAt:lastSnap||health.lastSnapshotAt||0});
   if(missing.length&&now-lastWarn>6*60*60*1000){
     await notify(await bgText('trackingIncomplete'),'error');
-    h.lastWarningAt=now;await set(HEALTH,h);
+    await updateHealth({lastWarningAt:now});
   }else if(lastSnap&&Number(health.lastEventAt||0)>lastSnap&&now-lastSnap>STALE_SNAPSHOT&&now-lastWarn>60*60*1000){
     await notify(await bgText('snapshotStale'),'error');
-    h.lastWarningAt=now;await set(HEALTH,h);
+    await updateHealth({lastWarningAt:now});
   }
 }
 
@@ -258,7 +263,7 @@ function record(type,p){
     }
     const max=Math.max(500,Math.min(50000,Number(settings.maxEvents)||5000));if(list.length>max)list.splice(0,list.length-max);
     await set(EVENTS,list);
-    await set(HEALTH,{...(await get(HEALTH,{})),lastEventAt:now,lastEventType:type});
+    await updateHealth({lastEventAt:now,lastEventType:type});
     await snapshot(type==='workspace');
     await rotateBackups(false);
     await applyRetention(false);
@@ -268,7 +273,7 @@ function record(type,p){
 async function reportRecordError(type,err){
   try{
     const message=String(err&&err.message||err).slice(0,500);
-    await set(HEALTH,{...(await get(HEALTH,{})),lastRecordErrorAt:Date.now(),lastRecordErrorType:type,lastRecordError:message});
+    await updateHealth({lastRecordErrorAt:Date.now(),lastRecordErrorType:type,lastRecordError:message},true);
   }catch(_){}
 }
 
@@ -302,7 +307,7 @@ async function startPolling(){
   await detectToolTabs();
   await detectSearches();
   const tick=async()=>{
-    try{await detectToolTabs();await detectSearches();await checkHealth()}
+    try{await detectToolTabs();await detectSearches();await checkHealth();await flushHealth()}
     catch(err){await reportRecordError('poll',err)}
     finally{pollTimer=setTimeout(tick,TOOL_POLL_MS)}
   };
@@ -344,6 +349,7 @@ Otzaria.on('plugin.boot',async()=>{
   await rotateBackups(false);
   await applyRetention(true);
   await checkHealth(true);
+  await flushHealth();
   await startPolling();
 });
 })();

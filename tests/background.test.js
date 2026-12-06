@@ -150,3 +150,17 @@ test('a failed polling round is reported and polling continues', async () => {
   await host.advance(5 * 1000);
   assert.deepEqual(host.storage.get('timeline.tool_state.v1').open, ['other-plugin|']);
 });
+
+test('writes the health record in batches, not once per event', async () => {
+  const host = await bootBackground();
+  const healthWrites = () => host.calls.filter(c => c.method === 'storage.set' && c.params.key === HEALTH).length;
+  const before = healthWrites();
+  for (let i = 0; i < 10; i++) {
+    await host.emit('reader.current_book_changed', { currentBook: 'ספר ' + i, currentBookId: 'b' + i });
+    await settle();
+  }
+  assert.equal(healthWrites(), before);
+  await host.advance(5 * 1000);
+  assert.equal(healthWrites(), before + 1);
+  assert.equal(host.storage.get(HEALTH).lastEventType, 'book');
+});
