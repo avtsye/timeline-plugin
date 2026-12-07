@@ -17,7 +17,7 @@ const STALE_SNAPSHOT=35*60*1000;
 const RETENTION_CHECK_GAP=60*60*1000;
 let q=Promise.resolve(),wired=false,pollTimer=null,knownToolTabs=new Set(),toolBaselineReady=false,lastHealthTick=0,bootPrivacyCleared=false,lastSearchSignatures=null,toolStatePersisted=false;
 
-const{call,get,set}=Core.hostClient(Otzaria);
+const{call,get,set,remove}=Core.hostClient(Otzaria);
 // The health record is kept in memory and written in batches: it changes on
 // every recorded event, but only the diagnostics screen reads it.
 let healthCache=null,healthDirty=false;
@@ -79,30 +79,171 @@ async function detectToolTabs(){
   if(changed){await set(TOOL_STATE,{open:[...current],updatedAt:Date.now()});toolStatePersisted=true}
 }
 
-// Storage of recorded events and snapshots. Everything that reads or writes
-// them in the background page goes through these two objects.
+// Storage of recorded events and snapshots. This page is the only writer of
+// the day keys, the day index (meta), the snapshots and the applied-request
+// list; see timeline-core.js. Everything that reads or writes them here goes
+// through eventStore and snapStore.
+const KEYS=Core.KEYS;
+let meta=null,todayCache=null,lastEvent=null,readyPromise=null;
+const saveMeta=()=>set(KEYS.eventsMeta,meta);
+async function ready(){
+  if(meta)return;
+  if(!readyPromise)readyPromise=ensureDayStorage().finally(()=>{readyPromise=null});
+  await readyPromise;
+}
+// Moves events from the single legacy key into day keys, once. A backup file
+// in the format the restore screen reads is written first.
+async function ensureDayStorage(){
+  const stored=await get(KEYS.eventsMeta,null);
+  if(stored&&stored.schemaVersion===1&&stored.days&&typeof stored.days==='object'){meta=stored;return}
+  let legacy=await get(EVENTS,null);
+  if((!Array.isArray(legacy)||!legacy.length)&&!await get(KEYS.legacyMigrationDone,false)){
+    const v1=await get(KEYS.legacyEvents,[]);
+    if(Array.isArray(v1)&&v1.length)legacy=v1;
+  }
+  legacy=Array.isArray(legacy)?legacy:[];
+  const now=Date.now();
+  let backupOk=true;
+  if(legacy.length){
+    const payload={schemaVersion:1,createdAt:new Date(now).toISOString(),events:legacy,snaps:await snapStore.read(),settings:await get(SETTINGS,{})};
+    const r=await call('fs.writeFile',{path:'backups/pre-day-storage-'+now+'.json',content:JSON.stringify(payload)});
+    backupOk=!!(r&&r.success);
+  }
+  const next=Core.emptyMeta();
+  let moved=0;
+  for(const[day,list]of Core.groupByDay(legacy)){
+    const r=await set(Core.shardKey(day),list);
+    if(!r||r.success===false)throw new Error('day storage migration failed at '+day);
+    next.days[day]={count:list.length,rev:1};moved+=list.length;
+  }
+  Object.assign(next,{rev:1,migratedAt:now,migratedEvents:moved,skippedEvents:legacy.length-moved,legacyBackupOk:backupOk});
+  const w=await set(KEYS.eventsMeta,next);
+  if(!w||w.success===false)throw new Error('day storage migration failed writing the index');
+  meta=next;
+  await updateHealth({dayStorageMigratedAt:now,dayStorageMigratedEvents:moved});
+}
+async function readDay(day){
+  if(todayCache&&todayCache.day===day)return todayCache.list;
+  const raw=await get(Core.shardKey(day),[]);
+  return Array.isArray(raw)?raw:[];
+}
+async function writeDay(day,list){
+  const r=list.length?await set(Core.shardKey(day),list):await remove(Core.shardKey(day));
+  if(r&&r.success===false)throw new Error('could not write '+Core.shardKey(day));
+  if(todayCache&&todayCache.day===day)todayCache.list=list;
+  if(list.length)meta.days[day]={count:list.length,rev:Number((meta.days[day]||{}).rev||0)+1};
+  else delete meta.days[day];
+  meta.rev++;
+}
+async function newestStoredEvent(before){
+  const days=Core.sortedDays(meta).filter(d=>d<before);
+  for(let i=days.length-1;i>=0;i--){const list=await readDay(days[i]);if(list.length)return list[list.length-1]}
+  return null;
+}
 const eventStore={
-  async readAll(){const raw=await get(EVENTS,[]);return Array.isArray(raw)?raw:[]},
-  // Adds an event, or extends the previous one when merge(prev) says so.
+  async readAll(){
+    await ready();
+    const out=[];
+    for(const day of Core.sortedDays(meta))for(const e of await readDay(day))out.push(e);
+    return out;
+  },
+  // Adds an event to today's key, or extends the previous one when
+  // merge(prev) says so. Only today's key and the index are written.
   async record(event,merge,maxEvents){
-    const list=await eventStore.readAll(),prev=list[list.length-1];
-    const merged=merge(prev);
-    if(!merged)list.push(event(prev));
-    if(list.length>maxEvents)list.splice(0,list.length-maxEvents);
-    await set(EVENTS,list);
+    await ready();
+    const day=Core.dayKey(Date.now());
+    if(!todayCache||todayCache.day!==day)todayCache={day,list:await readDay(day)};
+    const list=todayCache.list.slice();
+    if(lastEvent===null)lastEvent=await newestStoredEvent(day);
+    const prev=list.length?list[list.length-1]:lastEvent;
+    if(!(list.length&&merge(prev)))list.push(event(prev));
+    await writeDay(day,list);
+    lastEvent=list[list.length-1];
+    await eventStore.enforceCap(maxEvents);
+    await saveMeta();
+  },
+  // Drops the oldest events beyond maxEvents.
+  async enforceCap(maxEvents){
+    let excess=Core.metaTotal(meta)-maxEvents;
+    for(const day of Core.sortedDays(meta)){
+      if(excess<=0)break;
+      const list=await readDay(day);
+      const drop=Math.min(excess,list.length);
+      await writeDay(day,list.slice(drop));
+      excess-=drop;
+    }
   },
   // Removes the events older than cutoff, after archive(expired) has run.
+  // Whole days are dropped; only the day that contains the cutoff is filtered.
   async expireBefore(cutoff,archive){
-    const all=await eventStore.readAll(),expired=all.filter(e=>Number(e.time||0)<cutoff);
+    await ready();
+    const cutoffDay=Core.dayKey(cutoff),touched=[],expired=[];
+    for(const day of Core.sortedDays(meta)){
+      if(day>cutoffDay)break;
+      const list=await readDay(day),keep=list.filter(e=>Number(e.time||0)>=cutoff);
+      if(keep.length===list.length)continue;
+      for(const e of list)if(Number(e.time||0)<cutoff)expired.push(e);
+      touched.push([day,keep]);
+    }
     await archive(expired);
-    if(expired.length)await set(EVENTS,all.filter(e=>Number(e.time||0)>=cutoff));
+    for(const[day,keep]of touched)await writeDay(day,keep);
+    if(touched.length)await saveMeta();
     return expired.length;
+  },
+  // Applies one change request from the timeline page to the stored days.
+  async applyOp(op){
+    await ready();
+    for(const day of Core.opDays(op,Core.sortedDays(meta))){
+      const list=await readDay(day),next=Core.applyOpToEvents(list,op,day);
+      if(next.length!==list.length||op.kind==='importMerge'||op.kind==='replaceAll')await writeDay(day,next);
+    }
+    lastEvent=null;
+    await saveMeta();
   }
 };
 const snapStore={
   async read(){const raw=await get(SNAPS,[]);return Array.isArray(raw)?raw:[]},
-  write:list=>set(SNAPS,list)
+  async write(list){
+    const r=await set(SNAPS,list);
+    if(r&&r.success===false)throw new Error('could not write '+SNAPS);
+    await ready();meta.snapsRev=Number(meta.snapsRev||0)+1;meta.rev++;await saveMeta();
+  }
 };
+// Applies the timeline page's pending change requests, oldest first, and
+// records their ids so the page can drop them from its list.
+let appliedOps=null;
+async function applyUiOps(){
+  const pending=await get(KEYS.uiOps,[]);
+  if(!Array.isArray(pending)||!pending.length)return;
+  if(appliedOps===null){const raw=await get(KEYS.uiOpsApplied,[]);appliedOps=Array.isArray(raw)?raw:[]}
+  const done=new Set(appliedOps);
+  for(const op of pending){
+    if(!op||!op.id||done.has(op.id))continue;
+    if(op.kind==='applyLimits'){
+      const days=Number(op.retentionDays);
+      if(Number.isFinite(days)&&days>0){
+        const cutoff=op.at-days*86400000;
+        const expiredSnaps=[];
+        await eventStore.expireBefore(cutoff,async expired=>{
+          const snaps=await snapStore.read();
+          for(const s of snaps)if(Number(s.time||0)<cutoff)expiredSnaps.push(s);
+          await archiveExpired(expired,expiredSnaps);
+        });
+        if(expiredSnaps.length){const snaps=await snapStore.read();await snapStore.write(snaps.filter(s=>Number(s.time||0)>=cutoff))}
+      }
+      await eventStore.enforceCap(Core.clampMaxEvents(op.maxEvents));
+      await saveMeta();
+    }else{
+      await eventStore.applyOp(op);
+      const snaps=await snapStore.read(),next=Core.applyOpToSnapshots(snaps,op);
+      if(next!==snaps)await snapStore.write(next);
+    }
+    if(op.kind==='addSnapshot'&&op.snap)lastSnapshotTime=Math.max(Number(lastSnapshotTime||0),Number(op.snap.time||0));
+    appliedOps.push(op.id);done.add(op.id);
+    if(appliedOps.length>200)appliedOps.splice(0,appliedOps.length-200);
+    await set(KEYS.uiOpsApplied,appliedOps);
+  }
+}
 // Time of the newest stored snapshot, so that recording an event does not
 // have to read the whole snapshot list to decide whether a new one is due.
 let lastSnapshotTime=null;
@@ -294,7 +435,7 @@ async function startPolling(){
   await detectToolTabs();
   await detectSearches();
   const tick=async()=>{
-    try{await detectToolTabs();await detectSearches();await runMaintenance();await checkHealth();await flushHealth()}
+    try{await detectToolTabs();await detectSearches();await enqueue('ui-ops',applyUiOps);await runMaintenance();await checkHealth();await flushHealth()}
     catch(err){await reportRecordError('poll',err)}
     finally{pollTimer=setTimeout(tick,TOOL_POLL_MS)}
   };

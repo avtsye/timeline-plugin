@@ -593,43 +593,32 @@ async function renameSession(s){
   await set(NAMES,names);render();
 }
 // Every change to the stored events and snapshots goes through historyStore.
-// Each function updates the in-memory lists and returns false if storage
-// rejected the write.
-const writeOk=results=>!results.some(r=>r&&r.success===false);
+// This page never writes them: the background page owns those keys. A change
+// is stored as a request in timeline.ui_ops.v1 (the only key of this kind the
+// page writes), applied to the view at once, and applied to storage by the
+// background page on its next round. Each function returns false if storage
+// rejected the request.
+let storedEvents=[],storedSnaps=[],pendingOps=[];
+function composeHistory(){
+  const view=Core.applyOpsToView({events:storedEvents,snaps:storedSnaps},pendingOps);
+  events=view.events;snaps=view.snaps;
+}
+async function submitOp(kind,payload){
+  const op=Core.newOp(kind,payload,Date.now());
+  const current=await get(Core.KEYS.uiOps,[]);
+  const next=[...(Array.isArray(current)?current:[]),op];
+  const r=await set(Core.KEYS.uiOps,next);
+  if(r&&r.success===false)return false;
+  pendingOps=next;composeHistory();
+  return true;
+}
 const historyStore={
-  async removeEvents(removed){
-    const ids=new Set(removed.map(e=>e.id));
-    const next=events.filter(e=>!ids.has(e.id));
-    if(!writeOk([await set(EVENTS,next)]))return false;
-    events=next;return true;
-  },
-  async addSnapshot(snap){
-    const next=Core.applyOpToSnapshots(snaps,{kind:'addSnapshot',snap});
-    if(!writeOk([await set(SNAPS,next)]))return false;
-    snaps=next;return true;
-  },
-  async importMerge(incomingEvents,incomingSnaps){
-    const nextEvents=mergeById(events,incomingEvents),nextSnaps=mergeById(snaps,incomingSnaps);
-    if(!writeOk(await Promise.all([set(EVENTS,nextEvents),set(SNAPS,nextSnaps)])))return false;
-    events=nextEvents;snaps=nextSnaps;return true;
-  },
-  async replaceAll(nextEvents,nextSnaps){
-    if(!writeOk(await Promise.all([set(EVENTS,nextEvents),set(SNAPS,nextSnaps)])))return false;
-    events=nextEvents;snaps=nextSnaps;return true;
-  },
-  async clearAll(){
-    if(!writeOk(await Promise.all([set(EVENTS,[]),set(SNAPS,[])])))return false;
-    events=[];snaps=[];return true;
-  },
-  async applyLimits(){
-    const next=Core.applyLimits(events,snaps,settings,Date.now());
-    const writes=[];
-    if(next.events.length!==events.length)writes.push(set(EVENTS,next.events));
-    if(next.snaps.length!==snaps.length)writes.push(set(SNAPS,next.snaps));
-    if(!writes.length)return true;
-    if(!writeOk(await Promise.all(writes)))return false;
-    events=next.events;snaps=next.snaps;return true;
-  }
+  removeEvents:removed=>submitOp('deleteEvents',{ids:removed.map(e=>e.id),days:[...new Set(removed.map(e=>dk(e.time)))]}),
+  addSnapshot:snap=>submitOp('addSnapshot',{snap}),
+  importMerge:(incomingEvents,incomingSnaps)=>submitOp('importMerge',{events:incomingEvents,snaps:incomingSnaps}),
+  replaceAll:(nextEvents,nextSnaps)=>submitOp('replaceAll',{events:nextEvents,snaps:nextSnaps}),
+  clearAll:()=>submitOp('clearAll',{}),
+  applyLimits:()=>submitOp('applyLimits',{maxEvents:settings.maxEvents,retentionDays:settings.retentionDays})
 };
 async function removeHistoryEvents(predicate){
   const removed=events.filter(predicate);
@@ -1538,7 +1527,7 @@ function updateContinue(){
 async function createSnapshot(renderAfter=true,showNotice=true){
   const[rs,ws]=await Promise.all([call('reader.getCurrentState'),call('workspace.getActive')]);
   if(!rs.success||!rs.data){if(showNotice)await notify(tr('snapshot_create_failed'),'error');return null}
-  const snap={id:'snap-'+Date.now().toString(36),time:Date.now(),workspace:ws.success?ws.data:null,active:{bookUid:rs.data.bookUid,bookId:rs.data.currentBookId,index:rs.data.currentIndex},tabs:rs.data.openTabs||[]};
+  const snap={id:'snap-'+Date.now().toString(36),time:Date.now(),workspace:ws.success?ws.data:null,active:{bookUid:rs.data.bookUid,bookId:rs.data.currentBookId,index:rs.data.currentIndex},tabs:Core.snapshotTabs(rs.data)};
   if(!await historyStore.addSnapshot(snap)){if(showNotice)await notify(tr('snapshot_create_failed'),'error');return null}
   if(renderAfter)render();if(showNotice)await notify(tr('snapshot_saved'),'success');await publishHomepageState();return snap;
 }
@@ -1874,15 +1863,30 @@ function sync(){
   updateSavedFilterSelect();updateQuickButtons();applyTranslations();
 }
 // Reads the stored events and snapshots into memory. Used on load and refresh.
+// Until the background page has moved the history into day keys, the legacy
+// key is read as is.
 async function loadHistory(){
-  let stored=await get(EVENTS,[]);
-  const migrationDone=await get(Core.KEYS.legacyMigrationDone,false);
-  if(!migrationDone){
-    if(!Array.isArray(stored)||!stored.length){const old=await get(LEGACY,[]);if(Array.isArray(old)&&old.length){stored=old;await set(EVENTS,stored)}}
-    await set(Core.KEYS.legacyMigrationDone,true);
+  // The applied list is read first: the background page writes it after the
+  // data, so everything read below already includes those requests.
+  const applied=await get(Core.KEYS.uiOpsApplied,[]);
+  const[meta,storedSnapList,ops]=await Promise.all([get(Core.KEYS.eventsMeta,null),get(SNAPS,[]),get(Core.KEYS.uiOps,[])]);
+  if(meta&&meta.days){
+    const lists=await Promise.all(Core.sortedDays(meta).map(day=>get(Core.shardKey(day),[])));
+    storedEvents=lists.flatMap(list=>Array.isArray(list)?list:[]);
+  }else{
+    let legacy=await get(EVENTS,[]);
+    if(!Array.isArray(legacy)||!legacy.length)legacy=await get(LEGACY,[]);
+    storedEvents=Array.isArray(legacy)?legacy:[];
   }
-  const storedSnaps=await get(SNAPS,[]);
-  events=Array.isArray(stored)?stored:[];snaps=Array.isArray(storedSnaps)?storedSnaps:[];
+  storedSnaps=Array.isArray(storedSnapList)?storedSnapList:[];
+  await prunePendingOps(Array.isArray(ops)?ops:[],new Set(Array.isArray(applied)?applied:[]));
+  composeHistory();
+}
+// Drops requests the background page has applied.
+async function prunePendingOps(ops,applied){
+  const remaining=ops.filter(op=>op&&!applied.has(op.id));
+  if(remaining.length!==ops.length)await set(Core.KEYS.uiOps,remaining);
+  pendingOps=remaining;
 }
 async function load(){
   await loadHistory();

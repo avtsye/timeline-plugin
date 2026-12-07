@@ -17,8 +17,11 @@ async function bootBackground(options) {
   return host;
 }
 
+// Events as stored in the day keys, in day order.
 function storedEvents(host) {
-  return host.storage.get(EVENTS) || [];
+  const meta = host.storage.get('timeline.events.meta.v1');
+  if (!meta) return [];
+  return Object.keys(meta.days).sort().flatMap(day => host.storage.get('timeline.events.d.' + day) || []);
 }
 
 test('records a book change as an event', async () => {
