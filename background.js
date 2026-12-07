@@ -12,7 +12,7 @@ const SESSION_GAP=30*60*1000;
 const MERGE_GAP=2*60*1000;
 const SNAP_GAP=15*60*1000;
 const TOOL_POLL_MS=5000;
-const BACKUP_GAP=30*60*1000;
+const BACKUP_GAP=6*60*60*1000;
 const STALE_SNAPSHOT=35*60*1000;
 const RETENTION_CHECK_GAP=60*60*1000;
 let q=Promise.resolve(),wired=false,pollTimer=null,knownToolTabs=new Set(),toolBaselineReady=false,lastHealthTick=0,lastSearchSignatures=null,toolStatePersisted=false;
@@ -316,8 +316,14 @@ async function writeSummaryArchive(events,snaps,settings){
 }
 
 async function rotateBackups(force=false){
-  const now=Date.now(),last=await get(LAST_BACKUP,0);
-  if(!force&&now-Number(last||0)<BACKUP_GAP)return false;
+  // A full backup is taken at most every six hours, and only when the stored
+  // history changed since the previous one (the index revision differs).
+  await ready();
+  const now=Date.now(),raw=await get(LAST_BACKUP,0);
+  const last=raw&&typeof raw==='object'?raw:{at:Number(raw||0),rev:null};
+  if(!force&&now-Number(last.at||0)<BACKUP_GAP)return false;
+  if(!force&&last.rev===meta.rev)return true;
+  const rev=meta.rev;
   const[events,snaps,settings]=await Promise.all([eventStore.readAll(),snapStore.read(),get(SETTINGS,{})]);
   const payload=JSON.stringify({schemaVersion:1,createdAt:new Date(now).toISOString(),events,snaps,settings});
   const name='backups/backup-'+now+'.json';
@@ -329,7 +335,7 @@ async function rotateBackups(force=false){
     const files=list.data.entries.filter(x=>x.type==='file'&&/^backup-\d+\.json$/.test(x.name)).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
     while(files.length>5){const x=files.shift();await call('fs.deleteEntry',{path:x.path})}
   }
-  await set(LAST_BACKUP,now);
+  await set(LAST_BACKUP,{at:now,rev});
   await updateHealth({lastBackupAt:now});
   return true;
 }

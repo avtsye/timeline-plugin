@@ -209,7 +209,24 @@ test('backups still run from the idle loop', async () => {
   await host.emit('reader.current_book_changed', { currentBook: 'א', currentBookId: 'a' });
   await settle();
   await host.advance(31 * MIN);
+  assert.equal(backups(), first, 'not before six hours');
+  await host.advance(6 * 60 * MIN);
   assert.equal(backups(), first + 1);
+});
+
+test('no backup is taken when nothing changed since the previous one', async () => {
+  const host = await bootBackground();
+  const backups = () => [...host.files.keys()].filter(f => /^backups\/backup-\d+\.json$/.test(f)).length;
+  await host.emit('reader.current_book_changed', { currentBook: 'א', currentBookId: 'a' });
+  await settle();
+  await host.advance(6 * 60 * MIN + MIN);
+  const taken = backups();
+  host.storage.set('timeline.last_backup.v1', { at: 0, rev: host.storage.get('timeline.events.meta.v1').rev });
+  await host.emit('settings.changed', { key: 'isDarkMode', newValue: true });
+  await settle();
+  host.storage.set('timeline.last_backup.v1', { at: 0, rev: host.storage.get('timeline.events.meta.v1').rev });
+  await host.advance(MIN);
+  assert.equal(backups(), taken);
 });
 
 test('an idle background writes no backups', async () => {
