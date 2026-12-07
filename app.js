@@ -1240,14 +1240,36 @@ function sessionContextItems(s){
     {icon:'delete_24_regular',label:tr('delete'),danger:true,action:()=>deleteSession(s)}
   ];
 }
+// Re-reads history and re-renders only when something changed, and defers
+// rendering while the page is hidden.
+let renderPending=false,historyPollTimer=null;
 async function refreshTimelineData(){
-  await loadHistory();
-  rebuildEventIndex();render();
+  if(!await loadHistory())return;
+  rebuildEventIndex();
+  if(document.hidden){renderPending=true;return}
+  render();
 }
+// The background page records the same host event, so check shortly after it
+// and once more in case it had not finished writing.
 function scheduleLiveRefresh(){
   clearTimeout(liveRefreshTimer);
-  liveRefreshTimer=setTimeout(refreshTimelineData,250);
+  liveRefreshTimer=setTimeout(async()=>{
+    await refreshTimelineData();
+    liveRefreshTimer=setTimeout(refreshTimelineData,1100);
+  },400);
 }
+// Picks up what the background page records without a host event (tool tabs,
+// searches) and the requests it applied. Unchanged rounds read three small keys.
+function scheduleHistoryPoll(){
+  clearTimeout(historyPollTimer);
+  historyPollTimer=setTimeout(async()=>{
+    try{if(!document.hidden)await refreshTimelineData()}finally{scheduleHistoryPoll()}
+  },5000);
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden||!renderPending)return;
+  renderPending=false;render();
+});
 function minuteOfDay(ts){
   const d=new Date(ts);return d.getHours()*60+d.getMinutes()+d.getSeconds()/60;
 }
@@ -1863,24 +1885,41 @@ function sync(){
   updateSavedFilterSelect();updateQuickButtons();applyTranslations();
 }
 // Reads the stored events and snapshots into memory. Used on load and refresh.
-// Until the background page has moved the history into day keys, the legacy
-// key is read as is.
+// Day keys are cached with the revision the index gives them, so a refresh
+// reads only the index and the days that changed. Until the background page
+// has moved the history into day keys, the legacy key is read as is.
+// Returns whether the view changed.
+let historyRev=null,historySnapsRev=null;
+const dayCache=new Map();
 async function loadHistory(){
   // The applied list is read first: the background page writes it after the
   // data, so everything read below already includes those requests.
   const applied=await get(Core.KEYS.uiOpsApplied,[]);
-  const[meta,storedSnapList,ops]=await Promise.all([get(Core.KEYS.eventsMeta,null),get(SNAPS,[]),get(Core.KEYS.uiOps,[])]);
+  const[meta,ops]=await Promise.all([get(Core.KEYS.eventsMeta,null),get(Core.KEYS.uiOps,[])]);
+  let changed=false;
   if(meta&&meta.days){
-    const lists=await Promise.all(Core.sortedDays(meta).map(day=>get(Core.shardKey(day),[])));
-    storedEvents=lists.flatMap(list=>Array.isArray(list)?list:[]);
+    if(meta.rev!==historyRev){
+      const days=Core.sortedDays(meta);
+      for(const day of [...dayCache.keys()])if(!meta.days[day])dayCache.delete(day);
+      const stale=days.filter(day=>!dayCache.has(day)||dayCache.get(day).rev!==meta.days[day].rev);
+      const lists=await Promise.all(stale.map(day=>get(Core.shardKey(day),[])));
+      stale.forEach((day,i)=>dayCache.set(day,{rev:meta.days[day].rev,list:Array.isArray(lists[i])?lists[i]:[]}));
+      storedEvents=days.flatMap(day=>dayCache.get(day).list);
+      if(meta.snapsRev!==historySnapsRev){const list=await get(SNAPS,[]);storedSnaps=Array.isArray(list)?list:[];historySnapsRev=meta.snapsRev}
+      historyRev=meta.rev;changed=true;
+    }
   }else{
     let legacy=await get(EVENTS,[]);
     if(!Array.isArray(legacy)||!legacy.length)legacy=await get(LEGACY,[]);
-    storedEvents=Array.isArray(legacy)?legacy:[];
+    const list=await get(SNAPS,[]);
+    storedEvents=Array.isArray(legacy)?legacy:[];storedSnaps=Array.isArray(list)?list:[];
+    changed=true;
   }
-  storedSnaps=Array.isArray(storedSnapList)?storedSnapList:[];
+  const before=pendingOps.map(op=>op.id).join();
   await prunePendingOps(Array.isArray(ops)?ops:[],new Set(Array.isArray(applied)?applied:[]));
-  composeHistory();
+  if(pendingOps.map(op=>op.id).join()!==before)changed=true;
+  if(changed)composeHistory();
+  return changed;
 }
 // Drops requests the background page has applied.
 async function prunePendingOps(ops,applied){
@@ -1909,6 +1948,7 @@ async function load(){
   const pf=$('pluginFilter');
   pf.innerHTML='<option value="">'+esc(tr('all_plugins'))+'</option>'+installed.filter(p=>p.pluginId!=='timeline-plugin').map(p=>'<option value="'+esc(p.pluginId)+'">'+esc(p.name||p.pluginId)+'</option>').join('');
   enhanceSettingsRows();enhanceSelects();applyShellIcons();sync();syncSettingsPaneBottomInset();render();switchScreen('timeline');await updateTrackingStatus();await applyNewTabIntegration();await publishHomepageState();
+  scheduleHistoryPoll();
 }
 function theme(payload){
   if(!payload||!payload.colorScheme)return;
