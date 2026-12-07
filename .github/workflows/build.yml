@@ -37,11 +37,15 @@ jobs:
         run: |
           node --check app.js
           node --check background.js
+          node --check timeline-core.js
           node --check official-fluent-icons.js
           node --check tests/runtime-smoke.js
 
       - name: Runtime smoke
         run: node tests/runtime-smoke.js
+
+      - name: Behaviour tests
+        run: node --test tests/*.test.js
 
       - name: CSS architecture audit
         run: |
@@ -77,7 +81,7 @@ jobs:
         run: |
           node <<'NODE'
           const fs=require('fs');
-          const source=['app.js','background.js','index.html'].map(f=>fs.readFileSync(f,'utf8')).join('\n');
+          const source=['app.js','background.js','timeline-core.js','index.html'].map(f=>fs.readFileSync(f,'utf8')).join('\n');
           const api098=[
             'library.getBookDetails',
             'library.setProviderBooks',
@@ -107,7 +111,7 @@ jobs:
           mkdir -p dist
           FILE="timeline-plugin-${{ steps.version.outputs.version }}.otzplugin"
           rm -f "dist/$FILE"
-          zip -9 -j "dist/$FILE" manifest.json index.html app.js background.html background.js official-fluent-icons.js README.md
+          zip -9 -j "dist/$FILE" manifest.json index.html app.js background.html background.js timeline-core.js official-fluent-icons.js README.md
           unzip -t "dist/$FILE"
           echo "Built dist/$FILE"
 

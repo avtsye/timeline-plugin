@@ -1,10 +1,11 @@
 (() => {
 'use strict';
 
-const EVENTS='timeline.events.v2';
-const LEGACY='timeline.events.v1';
-const SNAPS='timeline.snapshots.v1';
-const SETTINGS='timeline.settings.v1';
+const Core=TimelineCore;
+const EVENTS=Core.KEYS.events;
+const LEGACY=Core.KEYS.legacyEvents;
+const SNAPS=Core.KEYS.snapshots;
+const SETTINGS=Core.KEYS.settings;
 const PINS='timeline.pins.v1';
 const COLLAPSED='timeline.collapsed.v1';
 const NAMES='timeline.names.v1';
@@ -12,7 +13,7 @@ const FAVORITES='timeline.favorites.v1';
 const SAVED_FILTERS='timeline.saved_filters.v1';
 const MIGRATIONS='timeline.plugin_migrations.v1';
 const NOTES='timeline.session_notes.v1';
-const HEALTH='timeline.health.v1';
+const HEALTH=Core.KEYS.health;
 
 const $=id=>document.getElementById(id);
 let events=[],snaps=[],searches=[],installed=[];
@@ -26,6 +27,10 @@ let eventIndex={byBook:new Map(),byPlugin:new Map(),byDay:new Map(),bySession:ne
 const call=async(m,p={})=>{try{return await Otzaria.call(m,p)}catch(_){return{success:false,data:null,error:_}}};
 const get=async(k,f)=>{const r=await call('storage.get',{key:k});return r&&r.success&&r.data!=null?r.data:f};
 const set=(k,v)=>call('storage.set',{key:k,value:v});
+// Math.max(...list) passes every element as an argument and throws a
+// RangeError on large lists, so long sessions and exports use a loop.
+function maxOf(values,fallback=0){let out=-Infinity;for(const v of values)if(v>out)out=v;return out===-Infinity?fallback:out}
+function minOf(values,fallback=0){let out=Infinity;for(const v of values)if(v<out)out=v;return out===Infinity?fallback:out}
 const I18N={
 he:{
 settings:'הגדרות',settings_advanced:'מתקדם',data_storage:'שמירת נתונים',backup_archive:'גיבוי וארכיון',clear_all_hint:'מחיקת כל היסטוריית ציר הזמן מהמכשיר.',close:'סגור',save:'שמור',language:'שפה',language_auto:'אוטומטי לפי אוצריא',language_appearance:'שפה ומראה',date_calendar:'תצוגת תאריכים',date_calendar_auto:'אוטומטי לפי השפה',date_calendar_hebrew:'עברי',date_calendar_gregorian:'לועזי',
@@ -58,7 +63,7 @@ restore_selected:'שחזר נבחרים',all_restore_points:'כל נקודות �
 export_timeline:'ייצוא ציר הזמן',choose_export:'בחר מה לייצא לקובץ JSON.',filtered_view:'התצוגה המסוננת',
 import_timeline:'ייבוא ציר הזמן',merge_import_confirm:'למזג את קובץ ציר הזמן עם הנתונים הקיימים?',import_done:'הייבוא הושלם',
 invalid_timeline_file:'קובץ ציר זמן לא תקין',read_file_failed:'קריאת הקובץ נכשלה',export_saved:'הייצוא נשמר',export_failed:'הייצוא נכשל',
-diagnostics_title:'אבחון',health:'בריאות',storage:'אחסון',last_snapshot:'נקודת שחזור אחרונה',internal_backups:'גיבויים פנימיים',
+diagnostics_title:'אבחון',health:'בריאות',storage:'אחסון',last_record_error:'שגיאת רישום אחרונה',last_snapshot:'נקודת שחזור אחרונה',internal_backups:'גיבויים פנימיים',
 tracking:'מעקב',missing_plugins:'תוספים חסרים',versions:'גרסאות',last:'אחרון',no_data:'אין נתון',no_event:'אין אירוע',
 permissions_ok:'ההרשאות המרכזיות תקינות',missing_permissions:'הרשאות חסרות',open_snapshot_browser:'פתח דפדפן נקודות שחזור',
 restore_internal_backup:'שחזור גיבוי פנימי',restore_internal_confirm:'לשחזר את הגיבוי הפנימי הזה? הנתונים הנוכחיים יוחלפו.',
@@ -103,7 +108,7 @@ restore_selected:'Restore selected',all_restore_points:'All restore points',prev
 export_timeline:'Export Timeline',choose_export:'Choose what to export to a JSON file.',filtered_view:'Filtered view',
 import_timeline:'Import Timeline',merge_import_confirm:'Merge this Timeline file with the existing data?',import_done:'Import completed',
 invalid_timeline_file:'Invalid Timeline file',read_file_failed:'Could not read the file',export_saved:'Export saved',export_failed:'Export failed',
-diagnostics_title:'Diagnostics',health:'Health',storage:'Storage',last_snapshot:'Last restore point',internal_backups:'Internal backups',
+diagnostics_title:'Diagnostics',health:'Health',storage:'Storage',last_record_error:'Last recording error',last_snapshot:'Last restore point',internal_backups:'Internal backups',
 tracking:'Tracking',missing_plugins:'Missing plugins',versions:'versions',last:'Last',no_data:'No data',no_event:'No event',
 permissions_ok:'Core permissions are available',missing_permissions:'Missing permissions',open_snapshot_browser:'Open restore point browser',
 restore_internal_backup:'Restore internal backup',restore_internal_confirm:'Restore this internal backup? Current data will be replaced.',
@@ -197,7 +202,7 @@ async function registerLocalizedShortcuts(){
   await call('app.registerShortcut',{id:'save-timeline-snapshot',label:currentLang==='he'?'שמור נקודת שחזור בציר הזמן':'Save a Timeline restore point',key:'ctrl+alt+s',command:'saveTimelineSnapshot'});
 }
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const dk=t=>{const d=new Date(t);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
+const dk=Core.dayKey;
 const fmt=v=>new Intl.DateTimeFormat(locale(),{hour:'2-digit',minute:'2-digit'}).format(new Date(v));
 const fmtDate=v=>formatDate(v,{day:'numeric',month:'short',year:'numeric'});
 
@@ -378,7 +383,7 @@ function parseQuery(raw){
 function eventSearchText(e){
   const d=e.data||{};
   return [
-    e.label,e.type,e.sessionId,d.currentBook,d.book,d.currentBookId,d.bookId,d.currentRef,d.ref,d.screen,
+    localizedEventLabel(e),e.label,e.type,e.sessionId,d.currentBook,d.book,d.currentBookId,d.bookId,d.currentRef,d.ref,d.screen,
     d.toolId,d.workspaceId,d.query,d.key,d.newValue,pluginName(d.toolId||''),names[e.sessionId],sessionNotes[e.sessionId]
   ].filter(Boolean).join(' ').toLowerCase();
 }
@@ -437,7 +442,7 @@ function sessions(list){
   for(const e of list){if(!m.has(e.sessionId))m.set(e.sessionId,[]);m.get(e.sessionId).push(e)}
   const ss=[...m.entries()].map(([id,a])=>{
     a.sort((x,y)=>x.time-y.time);
-    return{id,events:a,start:a[0].time,end:Math.max(...a.map(x=>x.endTime||x.time))}
+    return{id,events:a,start:a[0].time,end:maxOf(a.map(x=>x.endTime||x.time))}
   });
   const sort=$('sort').value;
   ss.sort((a,b)=>{
@@ -587,13 +592,38 @@ async function renameSession(s){
   if(next.trim())names[s.id]=next.trim();else delete names[s.id];
   await set(NAMES,names);render();
 }
+// Every change to the stored events and snapshots goes through historyStore.
+// This page never writes them: the background page owns those keys. A change
+// is stored as a request in timeline.ui_ops.v1 (the only key of this kind the
+// page writes), applied to the view at once, and applied to storage by the
+// background page on its next round. Each function returns false if storage
+// rejected the request.
+let storedEvents=[],storedSnaps=[],pendingOps=[];
+function composeHistory(){
+  const view=Core.applyOpsToView({events:storedEvents,snaps:storedSnaps},pendingOps);
+  events=view.events;snaps=view.snaps;
+}
+async function submitOp(kind,payload){
+  const op=Core.newOp(kind,payload,Date.now());
+  const current=await get(Core.KEYS.uiOps,[]);
+  const next=[...(Array.isArray(current)?current:[]),op];
+  const r=await set(Core.KEYS.uiOps,next);
+  if(r&&r.success===false)return false;
+  pendingOps=next;composeHistory();
+  return true;
+}
+const historyStore={
+  removeEvents:removed=>submitOp('deleteEvents',{ids:removed.map(e=>e.id),days:[...new Set(removed.map(e=>dk(e.time)))]}),
+  addSnapshot:snap=>submitOp('addSnapshot',{snap}),
+  importMerge:(incomingEvents,incomingSnaps)=>submitOp('importMerge',{events:incomingEvents,snaps:incomingSnaps}),
+  replaceAll:(nextEvents,nextSnaps)=>submitOp('replaceAll',{events:nextEvents,snaps:nextSnaps}),
+  clearAll:()=>submitOp('clearAll',{}),
+  applyLimits:()=>submitOp('applyLimits',{maxEvents:settings.maxEvents,retentionDays:settings.retentionDays})
+};
 async function removeHistoryEvents(predicate){
   const removed=events.filter(predicate);
   if(!removed.length)return 0;
-  const next=events.filter(e=>!predicate(e));
-  const result=await set(EVENTS,next);
-  if(result&&result.success===false){await notify(currentLang==='he'?'שמירת המחיקה נכשלה':'Could not save deletion','error');return 0}
-  events=next;
+  if(!await historyStore.removeEvents(removed)){await notify(currentLang==='he'?'שמירת המחיקה נכשלה':'Could not save deletion','error');return 0}
   removed.forEach(e=>favorites.delete(e.id));
   const remainingSessions=new Set(events.map(e=>e.sessionId));
   for(const id of [...pinned])if(!remainingSessions.has(id))pinned.delete(id);
@@ -889,8 +919,8 @@ function entityStats(list){
     sessions:new Set(list.map(e=>e.sessionId).filter(Boolean)).size,
     days:new Set(list.map(e=>dk(e.time))).size,
     minutes:estimateListMinutes(list),
-    first:Math.min(...times),
-    last:Math.max(...times)
+    first:minOf(times),
+    last:maxOf(times)
   };
 }
 function appendStatsRows(body,stats){
@@ -906,7 +936,7 @@ function appendStatsRows(body,stats){
 function sessionGroupsForEvents(list){
   const m=new Map();
   for(const e of list){const k=e.sessionId||'unknown';if(!m.has(k))m.set(k,[]);m.get(k).push(e)}
-  return[...m.entries()].map(([id,arr])=>{arr.sort((a,b)=>a.time-b.time);return{id,events:arr,start:arr[0].time,end:Math.max(...arr.map(e=>e.endTime||e.time))}}).sort((a,b)=>b.start-a.start);
+  return[...m.entries()].map(([id,arr])=>{arr.sort((a,b)=>a.time-b.time);return{id,events:arr,start:arr[0].time,end:maxOf(arr.map(e=>e.endTime||e.time))}}).sort((a,b)=>b.start-a.start);
 }
 function appendBatchedRows(target,items,rowFactory,batchSize=100){
   let shown=0,more=null;
@@ -1081,6 +1111,7 @@ function renderAnalyticsScreen(){
 async function renderDiagnosticsScreen(){
   const host=$('diagnosticsContent');if(!host)return;host.innerHTML='';
   const perms=await call('app.getGrantedPermissions'),backups=await call('fs.listDir',{path:'backups'});
+  health=await get(HEALTH,health);
   const ps=perms.success&&perms.data&&Array.isArray(perms.data.permissions)?perms.data.permissions:[];
   const required=['app.info.read','app.shortcuts','app.run_on_startup','app.background_keep_alive','app.startup_contributions','history.read','reader.open','workspace.read','workspace.manage','navigation.write','plugin.open_other','notifications.send','fs.user_files.read','fs.user_files.write','published_data.write','plugin.storage.read','plugin.storage.write','events.subscribe:navigation.changed','events.subscribe:reader.current_book_changed','events.subscribe:reader.current_ref_changed','events.subscribe:workspace.changed','events.subscribe:theme.changed','ui.feedback','events.subscribe:settings.changed'];
   const permissionLabelsEn={'app.info.read':'Read app information','app.shortcuts':'Keyboard shortcuts','app.run_on_startup':'Launch with Otzaria','app.background_keep_alive':'Background activity','app.startup_contributions':'Startup services','history.read':'Read history','reader.open':'Open books','workspace.read':'Read workspaces','workspace.manage':'Manage workspaces','navigation.write':'Navigate within the app','plugin.open_other':'Open other plugins','notifications.send':'Send notifications','fs.user_files.read':'Read user files','fs.user_files.write':'Save user files','published_data.write':'Publish plugin data','plugin.storage.read':'Read plugin storage','plugin.storage.write':'Write plugin storage','events.subscribe:navigation.changed':'Track navigation','events.subscribe:reader.current_book_changed':'Track book changes','events.subscribe:reader.current_ref_changed':'Track reading location','events.subscribe:workspace.changed':'Track workspace changes','events.subscribe:theme.changed':'Track theme changes','ui.feedback':'Send feedback','events.subscribe:settings.changed':'Track settings changes'};
@@ -1103,6 +1134,9 @@ async function renderDiagnosticsScreen(){
   healthSec.list.appendChild(makeNativeRow({icon:'history_24_regular',title:tr('last_snapshot'),subtitle:lastSnap?fmtDate(lastSnap)+' '+fmt(lastSnap):tr('no_data'),trailing:lastSnap&&now-lastSnap<35*60000?'✓':'!'}));
   healthSec.list.appendChild(makeNativeRow({icon:'archive_24_regular',title:tr('internal_backups'),subtitle:backupEntries.length+' '+tr('versions'),trailing:health.lastBackupAt?fmtDate(health.lastBackupAt)+' · '+fmt(health.lastBackupAt):''}));
   healthSec.list.appendChild(makeNativeRow({icon:'pulse_24_regular',title:tr('tracking'),subtitle:health.lastEventAt?tr('last')+' '+fmtDate(health.lastEventAt)+' · '+fmt(health.lastEventAt):tr('no_event'),trailing:health.lastEventType||'—'}));
+  if(health.lastRecordErrorAt&&health.lastRecordErrorAt>=Number(health.lastEventAt||0)){
+    healthSec.list.appendChild(makeNativeRow({icon:'warning_24_regular',title:tr('last_record_error'),subtitle:String(health.lastRecordError||''),trailing:fmtDate(health.lastRecordErrorAt)+' · '+fmt(health.lastRecordErrorAt)}));
+  }
   healthSec.list.appendChild(makeNativeRow({icon:'puzzle_piece_24_regular',title:tr('missing_plugins'),subtitle:missingPluginIds().join(', '),trailing:String(missingPluginIds().length),action:missingPluginIds().length?showMigrationManager:null,buttonLabel:tr('missing_plugin_mapping')}));
   host.appendChild(healthSec.section);
 
@@ -1206,15 +1240,36 @@ function sessionContextItems(s){
     {icon:'delete_24_regular',label:tr('delete'),danger:true,action:()=>deleteSession(s)}
   ];
 }
+// Re-reads history and re-renders only when something changed, and defers
+// rendering while the page is hidden.
+let renderPending=false,historyPollTimer=null;
 async function refreshTimelineData(){
-  const [ev,sn]=await Promise.all([get(EVENTS,[]),get(SNAPS,[])]);
-  if(Array.isArray(ev))events=ev;if(Array.isArray(sn))snaps=sn;
-  rebuildEventIndex();render();
+  if(!await loadHistory())return;
+  rebuildEventIndex();
+  if(document.hidden){renderPending=true;return}
+  render();
 }
+// The background page records the same host event, so check shortly after it
+// and once more in case it had not finished writing.
 function scheduleLiveRefresh(){
   clearTimeout(liveRefreshTimer);
-  liveRefreshTimer=setTimeout(refreshTimelineData,250);
+  liveRefreshTimer=setTimeout(async()=>{
+    await refreshTimelineData();
+    liveRefreshTimer=setTimeout(refreshTimelineData,1100);
+  },400);
 }
+// Picks up what the background page records without a host event (tool tabs,
+// searches) and the requests it applied. Unchanged rounds read three small keys.
+function scheduleHistoryPoll(){
+  clearTimeout(historyPollTimer);
+  historyPollTimer=setTimeout(async()=>{
+    try{if(!document.hidden)await refreshTimelineData()}finally{scheduleHistoryPoll()}
+  },5000);
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden||!renderPending)return;
+  renderPending=false;render();
+});
 function minuteOfDay(ts){
   const d=new Date(ts);return d.getHours()*60+d.getMinutes()+d.getSeconds()/60;
 }
@@ -1226,8 +1281,9 @@ function localizedEventLabel(ev){
     case 'workspace':return tr('workspace')+(d.workspaceName?' · '+d.workspaceName:'');
     case 'setting':return tr('settings_activity')+(d.key?' · '+d.key:'');
     case 'search':return tr('search_activity')+(d.query?' · '+d.query:'');
-    case 'tool':return tr('built_in_tool')+(d.toolId?' · '+String(d.toolId).replace(/^builtin\\./,''):'');
+    case 'tool':return tr('built_in_tool')+(d.toolId?' · '+String(d.toolId).replace(/^builtin\./,''):'');
     case 'plugin':return pluginName(d.toolId);
+    case 'book':case 'ref':return d.currentBook||d.book||d.currentBookId||d.bookId||ev.label||tr('book');
     default:return ev.label||d.title||ev.type;
   }
 }
@@ -1493,9 +1549,9 @@ function updateContinue(){
 async function createSnapshot(renderAfter=true,showNotice=true){
   const[rs,ws]=await Promise.all([call('reader.getCurrentState'),call('workspace.getActive')]);
   if(!rs.success||!rs.data){if(showNotice)await notify(tr('snapshot_create_failed'),'error');return null}
-  const snap={id:'snap-'+Date.now().toString(36),time:Date.now(),workspace:ws.success?ws.data:null,active:{bookUid:rs.data.bookUid,bookId:rs.data.currentBookId,index:rs.data.currentIndex},tabs:rs.data.openTabs||[]};
-  snaps.push(snap);if(snaps.length>300)snaps.splice(0,snaps.length-300);
-  await set(SNAPS,snaps);if(renderAfter)render();if(showNotice)await notify(tr('snapshot_saved'),'success');await publishHomepageState();return snap;
+  const snap={id:'snap-'+Date.now().toString(36),time:Date.now(),workspace:ws.success?ws.data:null,active:{bookUid:rs.data.bookUid,bookId:rs.data.currentBookId,index:rs.data.currentIndex},tabs:Core.snapshotTabs(rs.data)};
+  if(!await historyStore.addSnapshot(snap)){if(showNotice)await notify(tr('snapshot_create_failed'),'error');return null}
+  if(renderAfter)render();if(showNotice)await notify(tr('snapshot_saved'),'success');await publishHomepageState();return snap;
 }
 async function performRestoreSnapshot(s,selectedBookKeys=null){
   const keys=selectedBookKeys?new Set(selectedBookKeys.map(String)):null;
@@ -1606,17 +1662,13 @@ function showExportDialog(){
     const actions=document.createElement('div');actions.className='actions';
     const all=document.createElement('button');all.className='actionRecommended';all.textContent=tr('all');all.onclick=()=>exportPayload({schemaVersion:1,plugin:'timeline-plugin',scope:'all',exportedAt:new Date().toISOString(),events,snaps,settings,pins:[...pinned],collapsed:[...collapsed],favorites:[...favorites],names,sessionNotes,savedFilters,pluginMigrations},'otzaria-timeline-'+dk(Date.now()));
     const filteredNow=filtered();
-    const filteredBtn=document.createElement('button');filteredBtn.className='actionGhost';filteredBtn.textContent=tr('filtered_view');filteredBtn.disabled=!filteredNow.length;filteredBtn.onclick=()=>{const ev=filtered(),times=ev.map(e=>e.time),min=times.length?Math.min(...times):0,max=times.length?Math.max(...times):0;exportPayload({schemaVersion:1,plugin:'timeline-plugin',scope:'filtered',exportedAt:new Date().toISOString(),events:ev,snaps:snaps.filter(s=>s.time>=min-20*60000&&s.time<=max+20*60000)},'otzaria-timeline-filtered-'+dk(Date.now()))};
+    const filteredBtn=document.createElement('button');filteredBtn.className='actionGhost';filteredBtn.textContent=tr('filtered_view');filteredBtn.disabled=!filteredNow.length;filteredBtn.onclick=()=>{const ev=filtered(),times=ev.map(e=>e.time),min=minOf(times),max=maxOf(times);exportPayload({schemaVersion:1,plugin:'timeline-plugin',scope:'filtered',exportedAt:new Date().toISOString(),events:ev,snaps:snaps.filter(s=>s.time>=min-20*60000&&s.time<=max+20*60000)},'otzaria-timeline-filtered-'+dk(Date.now()))};
     const todayKey=dk(Date.now()),todayEvents=events.filter(e=>dk(e.time)===todayKey);
     const day=document.createElement('button');day.className='actionGhost';day.textContent=tr('today');day.disabled=!todayEvents.length;day.onclick=()=>{exportPayload({schemaVersion:1,plugin:'timeline-plugin',scope:'day',date:todayKey,events:todayEvents,snaps:snaps.filter(s=>dk(s.time)===todayKey)},'otzaria-timeline-'+todayKey)};
     actions.appendChild(all);actions.appendChild(filteredBtn);actions.appendChild(day);body.appendChild(actions);
   });
 }
-function mergeById(a,b){
-  const m=new Map();
-  [...(a||[]),...(b||[])].forEach(x=>{if(!x)return;const k=x.id||JSON.stringify([x.time,x.type,x.sessionId,x.label]);m.set(k,x)});
-  return[...m.values()].sort((x,y)=>(x.time||0)-(y.time||0));
-}
+const mergeById=Core.mergeById;
 async function importData(){
   const pick=await call('fs.pickUserFile',{title:tr('import_timeline'),extensions:['json'],access:'read'});
   if(!pick.success||pick.data.cancelled)return;
@@ -1626,12 +1678,12 @@ async function importData(){
     const data=JSON.parse(read.data);
     if(!data||data.plugin!=='timeline-plugin'||!Array.isArray(data.events))throw new Error('bad');
     if(!await askConfirm(tr('merge_import_confirm')))return;
-    events=mergeById(events,data.events);snaps=mergeById(snaps,data.snaps||data.snapshots||[]);
+    if(!await historyStore.importMerge(data.events,data.snaps||data.snapshots||[]))throw new Error('history write failed');
     if(data.settings)settings=Object.assign(settings,data.settings);
     pinned=new Set([...pinned,...(data.pins||[])]);collapsed=new Set([...collapsed,...(data.collapsed||[])]);favorites=new Set([...favorites,...(data.favorites||[])]);
     names=Object.assign({},names,data.names||{});sessionNotes=Object.assign({},sessionNotes,data.sessionNotes||{});pluginMigrations=Object.assign({},pluginMigrations,data.pluginMigrations||{});
     if(Array.isArray(data.savedFilters))savedFilters=[...savedFilters,...data.savedFilters].slice(-30);
-    await Promise.all([set(EVENTS,events),set(SNAPS,snaps),set(SETTINGS,settings),set(NOTES,sessionNotes),set(MIGRATIONS,pluginMigrations),set(SAVED_FILTERS,savedFilters),persistMeta()]);
+    await Promise.all([set(SETTINGS,settings),set(NOTES,sessionNotes),set(MIGRATIONS,pluginMigrations),set(SAVED_FILTERS,savedFilters),persistMeta()]);
     rebuildEventIndex();lastRenderSignature='';await resolveLanguage();await registerLocalizedShortcuts();applyTranslations();sync();render();await publishHomepageState();await notify(tr('import_done'),'success');
   }catch(_){await notify(tr('invalid_timeline_file'),'error')}
 }
@@ -1642,8 +1694,8 @@ async function restoreInternalBackup(path){
   try{
     const data=JSON.parse(read.data.content);
     if(!Array.isArray(data.events)||!Array.isArray(data.snaps))throw new Error('bad');
-    events=data.events;snaps=data.snaps;if(data.settings)settings=Object.assign(settings,data.settings);
-    await Promise.all([set(EVENTS,events),set(SNAPS,snaps),set(SETTINGS,settings)]);
+    if(!await historyStore.replaceAll(data.events,data.snaps))throw new Error('history write failed');
+    if(data.settings){settings=Object.assign(settings,data.settings);await set(SETTINGS,settings)}
     rebuildEventIndex();lastRenderSignature='';await resolveLanguage();applyTranslations();sync();render();await publishHomepageState();await notify(tr('backup_restored'),'success');
   }catch(_){await notify(tr('backup_invalid'),'error')}
 }
@@ -1720,7 +1772,7 @@ function showMigrationManager(){
 }
 function updatePrivacyStatus(){
   const now=Date.now();
-  if(settings.pauseUntilRestart){$('privacyStatus').textContent=tr('privacy_active_restart');return}
+  if(settings.pauseUntilRestart&&settings.pauseBootId&&settings.pauseBootId===runtimeBootId){$('privacyStatus').textContent=tr('privacy_active_restart');return}
   if(Number(settings.pauseUntil||0)>now){$('privacyStatus').textContent=tr('privacy_active_until')+' '+fmt(settings.pauseUntil);return}
   $('privacyStatus').textContent=tr('privacy_inactive');
 }
@@ -1832,24 +1884,63 @@ function sync(){
   document.body.classList.toggle('compact',!!settings.compactMode);
   updateSavedFilterSelect();updateQuickButtons();applyTranslations();
 }
-async function load(){
-  events=await get(EVENTS,[]);
-  const migrationDone=await get('timeline.legacy_migration_completed.v1',false);
-  if(!migrationDone){
-    if(!Array.isArray(events)||!events.length){const old=await get(LEGACY,[]);if(Array.isArray(old)&&old.length){events=old;await set(EVENTS,events)}}
-    await set('timeline.legacy_migration_completed.v1',true);
+// Reads the stored events and snapshots into memory. Used on load and refresh.
+// Day keys are cached with the revision the index gives them, so a refresh
+// reads only the index and the days that changed. Until the background page
+// has moved the history into day keys, the legacy key is read as is.
+// Returns whether the view changed.
+let historyRev=null,historySnapsRev=null,runtimeBootId=null;
+const dayCache=new Map();
+async function loadHistory(){
+  // The applied list is read first: the background page writes it after the
+  // data, so everything read below already includes those requests.
+  const applied=await get(Core.KEYS.uiOpsApplied,[]);
+  const[meta,ops,runtime]=await Promise.all([get(Core.KEYS.eventsMeta,null),get(Core.KEYS.uiOps,[]),get(Core.KEYS.runtime,{})]);
+  runtimeBootId=runtime&&runtime.bootId||null;
+  let changed=false;
+  if(meta&&meta.days){
+    if(meta.rev!==historyRev){
+      const days=Core.sortedDays(meta);
+      for(const day of [...dayCache.keys()])if(!meta.days[day])dayCache.delete(day);
+      const stale=days.filter(day=>!dayCache.has(day)||dayCache.get(day).rev!==meta.days[day].rev);
+      const lists=await Promise.all(stale.map(day=>get(Core.shardKey(day),[])));
+      stale.forEach((day,i)=>dayCache.set(day,{rev:meta.days[day].rev,list:Array.isArray(lists[i])?lists[i]:[]}));
+      storedEvents=days.flatMap(day=>dayCache.get(day).list);
+      if(meta.snapsRev!==historySnapsRev){const list=await get(SNAPS,[]);storedSnaps=Array.isArray(list)?list:[];historySnapsRev=meta.snapsRev}
+      historyRev=meta.rev;changed=true;
+    }
+  }else{
+    let legacy=await get(EVENTS,[]);
+    if(!Array.isArray(legacy)||!legacy.length)legacy=await get(LEGACY,[]);
+    const list=await get(SNAPS,[]);
+    storedEvents=Array.isArray(legacy)?legacy:[];storedSnaps=Array.isArray(list)?list:[];
+    changed=true;
   }
+  const before=pendingOps.map(op=>op.id).join();
+  await prunePendingOps(Array.isArray(ops)?ops:[],new Set(Array.isArray(applied)?applied:[]));
+  if(pendingOps.map(op=>op.id).join()!==before)changed=true;
+  if(changed)composeHistory();
+  return changed;
+}
+// Drops requests the background page has applied.
+async function prunePendingOps(ops,applied){
+  const remaining=ops.filter(op=>op&&!applied.has(op.id));
+  if(remaining.length!==ops.length)await set(Core.KEYS.uiOps,remaining);
+  pendingOps=remaining;
+}
+async function load(){
+  await loadHistory();
   const values=await Promise.all([
-    get(SNAPS,[]),get(SETTINGS,{}),get(PINS,[]),get(COLLAPSED,[]),get(FAVORITES,[]),get(NAMES,{}),
+    get(SETTINGS,{}),get(PINS,[]),get(COLLAPSED,[]),get(FAVORITES,[]),get(NAMES,{}),
     get(SAVED_FILTERS,[]),get(MIGRATIONS,{}),get(NOTES,{}),get(HEALTH,{})
   ]);
-  snaps=values[0];settings=Object.assign(settings,values[1]);
+  settings=Object.assign(settings,values[0]);
   settings.maxEvents=Math.max(500,Math.min(50000,Number(settings.maxEvents)||5000));
   settings.timelinePaging=['more','pages'].includes(settings.timelinePaging)?settings.timelinePaging:'more';
   settings.timelinePageSize=Math.max(25,Math.min(2000,Number(settings.timelinePageSize)||300));
    settings.retentionDays=Number.isFinite(Number(settings.retentionDays))?Math.max(0,Number(settings.retentionDays)):180;
-  pinned=new Set(values[2]||[]);collapsed=new Set(values[3]||[]);favorites=new Set(values[4]||[]);names=values[5]||{};
-  savedFilters=Array.isArray(values[6])?values[6]:[];pluginMigrations=values[7]||{};sessionNotes=values[8]||{};health=values[9]||{};
+  pinned=new Set(values[1]||[]);collapsed=new Set(values[2]||[]);favorites=new Set(values[3]||[]);names=values[4]||{};
+  savedFilters=Array.isArray(values[5])?values[5]:[];pluginMigrations=values[6]||{};sessionNotes=values[7]||{};health=values[8]||{};
   await resolveLanguage();
   await registerLocalizedShortcuts();
   const[sr,pr]=await Promise.all([call('history.listSearches',{limit:20}),call('plugin.listInstalled')]);
@@ -1858,6 +1949,7 @@ async function load(){
   const pf=$('pluginFilter');
   pf.innerHTML='<option value="">'+esc(tr('all_plugins'))+'</option>'+installed.filter(p=>p.pluginId!=='timeline-plugin').map(p=>'<option value="'+esc(p.pluginId)+'">'+esc(p.name||p.pluginId)+'</option>').join('');
   enhanceSettingsRows();enhanceSelects();applyShellIcons();sync();syncSettingsPaneBottomInset();render();switchScreen('timeline');await updateTrackingStatus();await applyNewTabIntegration();await publishHomepageState();
+  scheduleHistoryPoll();
 }
 function theme(payload){
   if(!payload||!payload.colorScheme)return;
@@ -2027,38 +2119,20 @@ document.querySelectorAll('.settingsTabBtn').forEach(btn=>{
   };
 });
 $('privacyHourBtn').onclick=async()=>{settings.pauseUntil=Date.now()+60*60*1000;settings.pauseUntilRestart=false;await set(SETTINGS,settings);updatePrivacyStatus();await notify(tr('tracking_paused'),'info')};
-$('privacySessionBtn').onclick=async()=>{settings.pauseUntilRestart=true;settings.pauseUntil=0;await set(SETTINGS,settings);updatePrivacyStatus();await notify(tr('tracking_paused'),'info')};
-$('privacyResumeBtn').onclick=async()=>{settings.pauseUntilRestart=false;settings.pauseUntil=0;settings.paused=false;await set(SETTINGS,settings);sync();await notify(tr('tracking_resumed'),'success')};
+$('privacySessionBtn').onclick=async()=>{const runtime=await get(Core.KEYS.runtime,{});runtimeBootId=runtime.bootId||null;settings.pauseUntilRestart=true;settings.pauseBootId=runtimeBootId;settings.pauseUntil=0;await set(SETTINGS,settings);updatePrivacyStatus();await notify(tr('tracking_paused'),'info')};
+$('privacyResumeBtn').onclick=async()=>{settings.pauseUntilRestart=false;settings.pauseBootId=null;settings.pauseUntil=0;settings.paused=false;await set(SETTINGS,settings);sync();await notify(tr('tracking_resumed'),'success')};
 $('pauseBtn').onclick=async()=>{settings.paused=!settings.paused;await set(SETTINGS,settings);sync();await notify(settings.paused?tr('tracking_paused'):tr('tracking_resumed'),settings.paused?'info':'success')};
 $('continueBtn').onclick=()=>restoreSnapshot(snaps[snaps.length-1]);
 $('snapshotBtn').onclick=()=>createSnapshot(true,true);
 $('exportBtn').onclick=showExportDialog;
 $('importBtn').onclick=importData;
 $('deleteRangeBtn').onclick=deleteDateRange;
-$('clearBtn').onclick=async()=>{if(await askConfirm(tr('clear_all_confirm'),{danger:true})){events=[];snaps=[];pinned.clear();collapsed.clear();favorites.clear();names={};sessionNotes={};await Promise.all([set(EVENTS,[]),set(SNAPS,[]),set(NOTES,{}),persistMeta()]);render();await publishHomepageState();await notify(tr('timeline_cleared'),'success')}};
+$('clearBtn').onclick=async()=>{if(await askConfirm(tr('clear_all_confirm'),{danger:true})){if(!await historyStore.clearAll()){await notify(currentLang==='he'?'ניקוי ציר הזמן נכשל':'Could not clear the timeline','error');return}pinned.clear();collapsed.clear();favorites.clear();names={};sessionNotes={};await Promise.all([set(NOTES,{}),persistMeta()]);rebuildEventIndex();lastRenderSignature='';render();await publishHomepageState();await notify(tr('timeline_cleared'),'success')}};
 
 async function applyStorageLimitsNow(){
-  const max=Math.max(500,Math.min(50000,Number(settings.maxEvents)||5000));
-  const days=Number(settings.retentionDays);
-  let nextEvents=Array.isArray(events)?events.slice():[];
-  let nextSnaps=Array.isArray(snaps)?snaps.slice():[];
-  if(nextEvents.length>max)nextEvents=nextEvents.slice(nextEvents.length-max);
-  if(Number.isFinite(days)&&days>0){
-    const cutoff=Date.now()-days*86400000;
-    nextEvents=nextEvents.filter(e=>Number(e.time||0)>=cutoff);
-    nextSnaps=nextSnaps.filter(s=>Number(s.time||0)>=cutoff);
-  }
-  const changedEvents=nextEvents.length!==events.length;
-  const changedSnaps=nextSnaps.length!==snaps.length;
-  events=nextEvents;snaps=nextSnaps;
-  if(changedEvents||changedSnaps){
-    const writes=[];
-    if(changedEvents)writes.push(set(EVENTS,events));
-    if(changedSnaps)writes.push(set(SNAPS,snaps));
-    const results=await Promise.all(writes);
-    if(results.some(r=>r&&r.success===false))return false;
-    rebuildEventIndex();
-  }
+  const before=events.length+snaps.length;
+  if(!await historyStore.applyLimits())return false;
+  if(events.length+snaps.length!==before)rebuildEventIndex();
   return true;
 }
 $('saveSettings').onclick=async()=>{
@@ -2142,5 +2216,13 @@ Otzaria.on('workspace.changed',scheduleLiveRefresh);
 Otzaria.on('reader.current_book_changed',scheduleLiveRefresh);
 Otzaria.on('reader.current_ref_changed',scheduleLiveRefresh);
 Otzaria.on('navigation.changed',scheduleLiveRefresh);
-Otzaria.on('plugin.resumed',async()=>{await refreshThemeFromHost();await load()});
+// Resuming only refreshes the data. A full load() would rebuild the filters,
+// reset the settings form and send the user back to the timeline screen.
+Otzaria.on('plugin.resumed',async()=>{
+  clearTimeout(liveRefreshTimer);
+  await refreshThemeFromHost();
+  const sr=await call('history.listSearches',{limit:20});
+  if(sr.success&&Array.isArray(sr.data))searches=sr.data;
+  await refreshTimelineData();
+});
 })();
