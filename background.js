@@ -92,7 +92,7 @@ let meta=null,todayCache=null,lastEvent=null,readyPromise=null;
 const saveMeta=()=>set(KEYS.eventsMeta,meta);
 async function ready(){
   if(meta)return;
-  if(!readyPromise)readyPromise=ensureDayStorage().finally(()=>{readyPromise=null});
+  if(!readyPromise)readyPromise=ensureDayStorage().then(removeLegacyIfVerified).finally(()=>{readyPromise=null});
   await readyPromise;
 }
 // Moves events from the single legacy key into day keys, once. A backup file
@@ -125,6 +125,19 @@ async function ensureDayStorage(){
   if(!w||w.success===false)throw new Error('day storage migration failed writing the index');
   meta=next;
   await updateHealth({dayStorageMigratedAt:now,dayStorageMigratedEvents:moved});
+}
+// Removes the legacy keys once the migration is verified: the backup file
+// was written and every migrated event is readable from the day keys.
+// Otherwise they are kept and the check runs again on the next start.
+async function removeLegacyIfVerified(){
+  if(!meta||meta.legacyRemoved||!meta.migratedAt)return;
+  if(!meta.legacyBackupOk){await updateHealth({legacyKeptReason:'backup failed'});return}
+  let readable=0;
+  for(const day of Core.sortedDays(meta))readable+=(await readDay(day)).length;
+  if(readable<Number(meta.migratedEvents||0)){await updateHealth({legacyKeptReason:'verification failed'});return}
+  await remove(EVENTS);await remove(KEYS.legacyEvents);
+  meta.legacyRemoved=true;await saveMeta();
+  await updateHealth({legacyKeptReason:null,legacyRemovedAt:Date.now()});
 }
 async function readDay(day){
   if(todayCache&&todayCache.day===day)return todayCache.list;

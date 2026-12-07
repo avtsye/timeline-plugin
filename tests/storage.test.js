@@ -152,3 +152,20 @@ test('the session continues across a day boundary', async () => {
   const [a, b] = stored(host);
   if (Core.dayKey(a.time) !== Core.dayKey(b.time)) assert.equal(a.sessionId, b.sessionId);
 });
+
+test('removes the legacy key after a verified migration', async () => {
+  const host = await boot({ storage: { 'timeline.events.v2': [ev('a', NOW - DAY)] } });
+  assert.equal(host.storage.has('timeline.events.v2'), false);
+  assert.equal(host.storage.get(META).legacyRemoved, true);
+  assert.deepEqual(stored(host).map(e => e.id), ['a']);
+});
+
+test('keeps the legacy key when the backup could not be written', async () => {
+  const host = createHost({ now: NOW, storage: { 'timeline.events.v2': [ev('a', NOW - DAY)] } });
+  host.state.failures.set('fs.writeFile', { error: 'no space' });
+  host.load('timeline-core.js', 'background.js');
+  await host.emit('plugin.boot', {});
+  await settle();
+  assert.equal(host.storage.get('timeline.events.v2').length, 1);
+  assert.notEqual(host.storage.get(META).legacyRemoved, true);
+});
