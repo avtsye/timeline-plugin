@@ -1772,7 +1772,7 @@ function showMigrationManager(){
 }
 function updatePrivacyStatus(){
   const now=Date.now();
-  if(settings.pauseUntilRestart){$('privacyStatus').textContent=tr('privacy_active_restart');return}
+  if(settings.pauseUntilRestart&&settings.pauseBootId&&settings.pauseBootId===runtimeBootId){$('privacyStatus').textContent=tr('privacy_active_restart');return}
   if(Number(settings.pauseUntil||0)>now){$('privacyStatus').textContent=tr('privacy_active_until')+' '+fmt(settings.pauseUntil);return}
   $('privacyStatus').textContent=tr('privacy_inactive');
 }
@@ -1889,13 +1889,14 @@ function sync(){
 // reads only the index and the days that changed. Until the background page
 // has moved the history into day keys, the legacy key is read as is.
 // Returns whether the view changed.
-let historyRev=null,historySnapsRev=null;
+let historyRev=null,historySnapsRev=null,runtimeBootId=null;
 const dayCache=new Map();
 async function loadHistory(){
   // The applied list is read first: the background page writes it after the
   // data, so everything read below already includes those requests.
   const applied=await get(Core.KEYS.uiOpsApplied,[]);
-  const[meta,ops]=await Promise.all([get(Core.KEYS.eventsMeta,null),get(Core.KEYS.uiOps,[])]);
+  const[meta,ops,runtime]=await Promise.all([get(Core.KEYS.eventsMeta,null),get(Core.KEYS.uiOps,[]),get(Core.KEYS.runtime,{})]);
+  runtimeBootId=runtime&&runtime.bootId||null;
   let changed=false;
   if(meta&&meta.days){
     if(meta.rev!==historyRev){
@@ -2118,8 +2119,8 @@ document.querySelectorAll('.settingsTabBtn').forEach(btn=>{
   };
 });
 $('privacyHourBtn').onclick=async()=>{settings.pauseUntil=Date.now()+60*60*1000;settings.pauseUntilRestart=false;await set(SETTINGS,settings);updatePrivacyStatus();await notify(tr('tracking_paused'),'info')};
-$('privacySessionBtn').onclick=async()=>{settings.pauseUntilRestart=true;settings.pauseUntil=0;await set(SETTINGS,settings);updatePrivacyStatus();await notify(tr('tracking_paused'),'info')};
-$('privacyResumeBtn').onclick=async()=>{settings.pauseUntilRestart=false;settings.pauseUntil=0;settings.paused=false;await set(SETTINGS,settings);sync();await notify(tr('tracking_resumed'),'success')};
+$('privacySessionBtn').onclick=async()=>{const runtime=await get(Core.KEYS.runtime,{});runtimeBootId=runtime.bootId||null;settings.pauseUntilRestart=true;settings.pauseBootId=runtimeBootId;settings.pauseUntil=0;await set(SETTINGS,settings);updatePrivacyStatus();await notify(tr('tracking_paused'),'info')};
+$('privacyResumeBtn').onclick=async()=>{settings.pauseUntilRestart=false;settings.pauseBootId=null;settings.pauseUntil=0;settings.paused=false;await set(SETTINGS,settings);sync();await notify(tr('tracking_resumed'),'success')};
 $('pauseBtn').onclick=async()=>{settings.paused=!settings.paused;await set(SETTINGS,settings);sync();await notify(settings.paused?tr('tracking_paused'):tr('tracking_resumed'),settings.paused?'info':'success')};
 $('continueBtn').onclick=()=>restoreSnapshot(snaps[snaps.length-1]);
 $('snapshotBtn').onclick=()=>createSnapshot(true,true);

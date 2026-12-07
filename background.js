@@ -15,7 +15,7 @@ const TOOL_POLL_MS=5000;
 const BACKUP_GAP=30*60*1000;
 const STALE_SNAPSHOT=35*60*1000;
 const RETENTION_CHECK_GAP=60*60*1000;
-let q=Promise.resolve(),wired=false,pollTimer=null,knownToolTabs=new Set(),toolBaselineReady=false,lastHealthTick=0,bootPrivacyCleared=false,lastSearchSignatures=null,toolStatePersisted=false;
+let q=Promise.resolve(),wired=false,pollTimer=null,knownToolTabs=new Set(),toolBaselineReady=false,lastHealthTick=0,lastSearchSignatures=null,toolStatePersisted=false;
 
 const{call,get,set,remove}=Core.hostClient(Otzaria);
 // The health record is kept in memory and written in batches: it changes on
@@ -84,6 +84,10 @@ async function detectToolTabs(){
 // list; see timeline-core.js. Everything that reads or writes them here goes
 // through eventStore and snapStore.
 const KEYS=Core.KEYS;
+// Identifies this run of the background page. "Pause until restart" stores
+// the id it applies to, so a new run ends the pause without this page
+// writing the settings, which belong to the timeline page.
+const bootId='b-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,6);
 let meta=null,todayCache=null,lastEvent=null,readyPromise=null;
 const saveMeta=()=>set(KEYS.eventsMeta,meta);
 async function ready(){
@@ -364,7 +368,8 @@ function record(type,p){
       trackFind:true,trackSearches:true,trackSettingsChanges:true,pauseUntil:0,pauseUntilRestart:false
     },await get(SETTINGS,{}));
     const now=Date.now();
-    if(settings.paused||settings.pauseUntilRestart||Number(settings.pauseUntil||0)>now)return;
+    const pausedThisRun=settings.pauseUntilRestart&&settings.pauseBootId===bootId;
+    if(settings.paused||pausedThisRun||Number(settings.pauseUntil||0)>now)return;
     const enabled={book:settings.trackBooks!==false,ref:settings.trackRefs!==false,plugin:settings.trackPlugins!==false,tool:settings.trackTools!==false,workspace:settings.trackWorkspaces!==false,navigation:settings.trackNavigation!==false,find:settings.trackFind!==false,search:settings.trackSearches!==false,setting:settings.trackSettingsChanges!==false};
     if(enabled[type]===false)return;
     if((type==='plugin'||type==='tool')&&p&&p.toolId==='timeline-plugin')return;
@@ -466,11 +471,7 @@ function wire(){
   });
 }
 Otzaria.on('plugin.boot',async()=>{
-  if(!bootPrivacyCleared){
-    bootPrivacyCleared=true;
-    const s=Object.assign({},await get(SETTINGS,{}));
-    if(s.pauseUntilRestart){s.pauseUntilRestart=false;await set(SETTINGS,s)}
-  }
+  await set(KEYS.runtime,{bootId,bootedAt:Date.now()});
   wire();
   await registerLocalizedShortcuts();
   await enqueue('boot',async()=>{await snapshot(false);await rotateBackups(false);await applyRetention(true)});

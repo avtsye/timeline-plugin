@@ -236,3 +236,23 @@ test('stores structured data without a display label', async () => {
   assert.equal(event.label, undefined);
   assert.deepEqual(event.data, { key: 'isDarkMode', newValue: true });
 });
+
+test('pause until restart applies to the run it was set in', async () => {
+  const host = await bootBackground({ storage: { 'timeline.settings.v1': { pauseUntilRestart: true, pauseBootId: 'b-previous-run' } } });
+  await host.emit('reader.current_book_changed', { currentBook: 'א', currentBookId: 'a' });
+  await settle();
+  assert.equal(storedEvents(host).length, 1, 'a pause from an earlier run has ended');
+  const { bootId } = host.storage.get('timeline.runtime.v1');
+  host.storage.set('timeline.settings.v1', { pauseUntilRestart: true, pauseBootId: bootId });
+  await host.advance(3 * MIN);
+  await host.emit('reader.current_book_changed', { currentBook: 'ב', currentBookId: 'b' });
+  await settle();
+  assert.equal(storedEvents(host).length, 1, 'paused for this run');
+});
+
+test('the background page never writes the settings', async () => {
+  const host = await bootBackground({ storage: { 'timeline.settings.v1': { pauseUntilRestart: true } } });
+  await host.emit('reader.current_book_changed', { currentBook: 'א', currentBookId: 'a' });
+  await host.advance(10 * MIN);
+  assert.equal(host.calls.filter(c => c.method === 'storage.set' && c.params.key === 'timeline.settings.v1').length, 0);
+});
