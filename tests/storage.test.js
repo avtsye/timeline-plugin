@@ -169,3 +169,16 @@ test('keeps the legacy key when the backup could not be written', async () => {
   assert.equal(host.storage.get('timeline.events.v2').length, 1);
   assert.notEqual(host.storage.get(META).legacyRemoved, true);
 });
+
+test('with 50,000 stored events one recording moves less than 200 KB through the bridge', async () => {
+  const N = 50000;
+  const events = Array.from({ length: N }, (_, i) => ev('e' + i, NOW - (N - i) * 200000));
+  const host = await boot({ storage: { 'timeline.events.v2': events, 'timeline.settings.v1': { maxEvents: 50000, retentionDays: 0 } } });
+  assert.equal(Core.metaTotal(host.storage.get(META)), N);
+  await bookChange(host, 'warm-up');
+  host.setNow(host.now + 3 * MIN);
+  host.resetTraffic();
+  await bookChange(host, 'x');
+  assert.ok(host.traffic.bytes < 200 * 1024, 'bytes: ' + host.traffic.bytes);
+  assert.equal(Core.metaTotal(host.storage.get(META)), N);
+});
